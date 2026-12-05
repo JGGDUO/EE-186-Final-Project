@@ -7,6 +7,7 @@
 // Must match the sender structure
 typedef struct struct_message
 {
+  char id = 0;
   float ax, ay, az;
   float gx, gy, gz;
 } struct_message;
