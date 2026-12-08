@@ -34,7 +34,7 @@ typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t;
 typedef struct { const int16_t *data; uint32_t len; } drum_t;
 // drum_t kick, snare, closed_hat, mid_tom, crash;
 
-typedef struct { uint8_t drum; uint8_t velocity; char id; } drum_t;
+typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
 
 /* USER CODE END PTD */
 
