@@ -8,8 +8,8 @@
 typedef struct struct_message
 {
   char id = 0;
-  float ax, ay, az;
-  float gx, gy, gz;
+  int16_t ax, ay, az;
+  int16_t gx, gy, gz;
 } struct_message;
 
 // Create a struct_message called myData

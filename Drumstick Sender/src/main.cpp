@@ -19,8 +19,8 @@ uint8_t BROADCAST[] = {0xB4, 0xBF, 0xE9, 0x6B, 0x15, 0x70};
 typedef struct struct_message
 {
   char id = 0;
-  float ax, ay, az;
-  float gx, gy, gz;
+  int16_t ax, ay, az;
+  int16_t gx, gy, gz;
 } struct_message;
 
 // Create a struct_message called myData
@@ -83,13 +83,15 @@ void loop()
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
 
-  myData.ax = a.acceleration.x;
-  myData.ay = a.acceleration.y;
-  myData.az = a.acceleration.z;
+  const float A = 2048.0f / SENSORS_GRAVITY_STANDARD; // 16G range, 16-bit signed integer
+  myData.ax = lroundf(a.acceleration.x * A);
+  myData.ay = lroundf(a.acceleration.y * A);
+  myData.az = lroundf(a.acceleration.z * A);
 
-  myData.gx = g.gyro.x;
-  myData.gy = g.gyro.y;
-  myData.gz = g.gyro.z;
+  const float G = 16.4f / SENSORS_DPS_TO_RADS; // 2000 deg/s range, 16-bit signed integer
+  myData.gx = lroundf(g.gyro.x * G);
+  myData.gy = lroundf(g.gyro.y * G);
+  myData.gz = lroundf(g.gyro.z * G);
 
   // Send message via ESP-NOW
   esp_err_t result = esp_now_send(BROADCAST, (uint8_t *)&myData, sizeof(myData));
