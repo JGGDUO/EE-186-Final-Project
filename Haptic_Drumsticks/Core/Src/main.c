@@ -29,12 +29,13 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct { 
-  uint8_t buf[8]; 
-} motion_data;
+typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t;
 
 typedef struct { const int16_t *data; uint32_t len; } drum_t;
-drum_t kick, snare, closed_hat, mid_tom, crash;
+// drum_t kick, snare, closed_hat, mid_tom, crash;
+
+typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -56,6 +57,8 @@ DAC_HandleTypeDef hdac1;
 I2C_HandleTypeDef hi2c1;
 
 UART_HandleTypeDef hlpuart1;
+UART_HandleTypeDef huart2;
+DMA_HandleTypeDef hdma_usart2_rx;
 
 SAI_HandleTypeDef hsai_BlockA1;
 DMA_HandleTypeDef hdma_sai1_a;
@@ -77,20 +80,11 @@ const osThreadAttr_t compute_trans_attributes = {
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
 /* USER CODE BEGIN PV */
-/* ESP32 7-bit I2C address = 0b1000001 (0x41).
- * HAL expects it shifted left one place so bit 0 is free for R/W:
- *   0b1000001 << 1 = 0b10000010 (0x82)
- * HAL sets bit 0 itself on each transfer:
- *   Write (e.g. IsDeviceReady):  0b10000010 = 0x82
- *   Read  (Master_Receive):      0b10000011 = 0x83
- * So always pass the shifted address with bit 0 = 0, never 0x83 directly. */
-#define ESP_SLAVE_ADDR 0b10000011  // = 0b10000010
-
-osMessageQueueId_t ESP_Queue;
-
-/* Task arguments referenced by the .ioc (FREERTOS.Tasks01) */
-motion_data i2c_buf;
-motion_data data;
+static uint8_t rx_dma[128];
+static uint16_t rx_last;
+static osMessageQueueId_t imuQueue;
+static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -104,11 +98,12 @@ static void MX_DAC1_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_SAI1_Init(void);
 static void MX_LPUART1_UART_Init(void);
+static void MX_USART2_UART_Init(void);
 void ESP_reciever(void *argument);
 void comp_trans(void *argument);
 
 /* USER CODE BEGIN PFP */
-static void I2C_Report(const char *stage, HAL_StatusTypeDef st, uint32_t elapsed_ms, uint32_t timeout_ms);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -155,6 +150,7 @@ int main(void)
   MX_TIM6_Init();
   MX_SAI1_Init();
   MX_LPUART1_UART_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 
   /* USER CODE END 2 */
@@ -175,15 +171,16 @@ int main(void)
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  ESP_Queue = osMessageQueueNew(8, sizeof(motion_data), NULL);
+  /* add queues, ... */
+  imuQueue = osMessageQueueNew(8, sizeof(imu_msg_t), NULL);
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
   /* creation of ESPRead */
-  ESPReadHandle = osThreadNew(ESP_reciever, (void*) &i2c_buf, &ESPRead_attributes);
+  ESPReadHandle = osThreadNew(ESP_reciever, NULL, &ESPRead_attributes);
 
   /* creation of compute_trans */
-  compute_transHandle = osThreadNew(comp_trans, (void*) &data, &compute_trans_attributes);
+  compute_transHandle = osThreadNew(comp_trans, NULL, &compute_trans_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -220,7 +217,7 @@ void SystemClock_Config(void)
 
   /** Configure the main internal regulator output voltage
   */
-  if (HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1) != HAL_OK)
+  if (HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1_BOOST) != HAL_OK)
   {
     Error_Handler();
   }
@@ -232,7 +229,13 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.MSIState = RCC_MSI_ON;
   RCC_OscInitStruct.MSICalibrationValue = 0;
   RCC_OscInitStruct.MSIClockRange = RCC_MSIRANGE_6;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_MSI;
+  RCC_OscInitStruct.PLL.PLLM = 1;
+  RCC_OscInitStruct.PLL.PLLN = 60;
+  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+  RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+  RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -242,12 +245,12 @@ void SystemClock_Config(void)
   */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_MSI;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_5) != HAL_OK)
   {
     Error_Handler();
   }
@@ -367,7 +370,7 @@ static void MX_DAC1_Init(void)
   */
   sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
   sConfig.DAC_Trigger = DAC_TRIGGER_T6_TRGO;
-  sConfig.DAC_HighFrequency = DAC_HIGH_FREQUENCY_INTERFACE_MODE_DISABLE;
+  sConfig.DAC_HighFrequency = DAC_HIGH_FREQUENCY_INTERFACE_MODE_ABOVE_80MHZ;
   sConfig.DAC_OutputBuffer = DAC_OUTPUTBUFFER_ENABLE;
   sConfig.DAC_ConnectOnChipPeripheral = DAC_CHIPCONNECT_ENABLE;
   sConfig.DAC_UserTrimming = DAC_TRIMMING_FACTORY;
@@ -397,7 +400,7 @@ static void MX_I2C1_Init(void)
 
   /* USER CODE END I2C1_Init 1 */
   hi2c1.Instance = I2C1;
-  hi2c1.Init.Timing = 0x00100D14;
+  hi2c1.Init.Timing = 0x30A175AB;
   hi2c1.Init.OwnAddress1 = 0;
   hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
   hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
@@ -474,6 +477,54 @@ static void MX_LPUART1_UART_Init(void)
   /* USER CODE BEGIN LPUART1_Init 2 */
 
   /* USER CODE END LPUART1_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 460800;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart2.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart2.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart2.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart2, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart2, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
 
 }
 
@@ -568,6 +619,9 @@ static void MX_DMA_Init(void)
   /* DMA1_Channel2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel2_IRQn);
+  /* DMA1_Channel3_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
 
 }
 
@@ -744,14 +798,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Alternate = GPIO_AF12_SDMMC1;
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PD3 PD4 PD5 PD6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF7_USART2;
-  HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
-
   /*Configure GPIO pins : PB3 PB4 PB5 */
   GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
@@ -774,70 +820,43 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-/* Decode an I2C failure and print a diagnosis over LPUART.
- *   stage      : "probe" (IsDeviceReady) or "read" (Master_Receive)
- *   elapsed_ms : how long the call took -- separates "fast NACK" from "hung bus"
- *   timeout_ms : the timeout that was passed to the HAL call
- */
-static void I2C_Report(const char *stage, HAL_StatusTypeDef st, uint32_t elapsed_ms, uint32_t timeout_ms)
-{
-  uint32_t err = HAL_I2C_GetError(&hi2c1);
-
-  /* Raw pin levels. IDR is readable even in AF mode. Idle bus must read 1/1. */
-  int scl = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_8) == GPIO_PIN_SET);
-  int sda = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_9) == GPIO_PIN_SET);
-
-  const char *st_str = (st == HAL_ERROR)   ? "ERROR"   :
-                       (st == HAL_BUSY)    ? "BUSY"    :
-                       (st == HAL_TIMEOUT) ? "TIMEOUT" : "OK";
-
-  /* Decode error flags */
-  char flags[64] = "";
-  int f = 0;
-  if (err == HAL_I2C_ERROR_NONE)       f += snprintf(flags + f, sizeof flags - f, "NONE ");
-  if (err & HAL_I2C_ERROR_BERR)        f += snprintf(flags + f, sizeof flags - f, "BERR ");
-  if (err & HAL_I2C_ERROR_ARLO)        f += snprintf(flags + f, sizeof flags - f, "ARLO ");
-  if (err & HAL_I2C_ERROR_AF)          f += snprintf(flags + f, sizeof flags - f, "NACK ");
-  if (err & HAL_I2C_ERROR_OVR)         f += snprintf(flags + f, sizeof flags - f, "OVR ");
-  if (err & HAL_I2C_ERROR_DMA)         f += snprintf(flags + f, sizeof flags - f, "DMA ");
-  if (err & HAL_I2C_ERROR_TIMEOUT)     f += snprintf(flags + f, sizeof flags - f, "TIMEOUT ");
-  if (err & HAL_I2C_ERROR_SIZE)        f += snprintf(flags + f, sizeof flags - f, "SIZE ");
-
-  /* Best-guess diagnosis */
-  const char *hint;
-  if (st == HAL_BUSY) {
-    if (!scl || !sda)
-      hint = "Bus line stuck LOW before START. Check pull-ups, shorts, or ESP holding SDA (power-cycle both).";
-    else
-      hint = "Peripheral busy but lines high. Previous transfer didn't finish; re-init I2C.";
+static void parse_byte(uint8_t byte) {
+  static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
+  switch(state) {
+    case 0: if (byte == 0xAA) state = 1; break;
+    case 1: if (byte == 0xFF) {state = 2; n = 0; sum = 0;}
+            else if (byte != 0xAA) state = 0;
+            break;
+    case 2: buf[n++] = byte; sum += byte;
+            if (n == sizeof(buf)) state = 3;
+            break;
+    case 3: if (byte == sum) {
+      osMessageQueuePut(imuQueue, buf, 0, 0);
+      rx_latest = *(imu_msg_t *)buf;
+      rx_good++;
+    } else {
+      rx_bad++;
+    }
+    state = 0;
+    break;
   }
-  else if (err & HAL_I2C_ERROR_BERR)
-    hint = "Bus error: glitch/misplaced START/STOP. Check GND between boards, wire length, pull-ups.";
-  else if (err & HAL_I2C_ERROR_ARLO)
-    hint = "Arbitration lost: SDA didn't follow what STM32 drove. Noise, weak pull-ups, or ESP driving SDA.";
-  else if (err & HAL_I2C_ERROR_AF)
-    hint = "NACK: address sent but nobody ACKed 0x41. ESP slave not running, wrong pins, or SDA/SCL swapped.";
-  else if (err & HAL_I2C_ERROR_TIMEOUT) {
-    if (elapsed_ms < timeout_ms)
-      /* IsDeviceReady clears NACK each trial and reports TIMEOUT after the last one */
-      hint = "All trials NACKed quickly: nobody at 0x41. ESP slave not running, wrong pins, or SDA/SCL swapped.";
-    else if (!scl || !sda)
-      hint = "Hung with a line LOW: stuck bus. Check pull-ups / shorts; power-cycle ESP.";
-    else
-      hint = "Hung with lines high: no STOP/NACK seen. Missing pull-ups (slow edges) or STM32 pin not connected.";
-  }
-  else if (err & HAL_I2C_ERROR_OVR)
-    hint = "Overrun: STM32 didn't read RXDR in time (task preempted?).";
-  else
-    hint = "Unknown failure.";
+}
 
-  char msg[256];
-  int n = snprintf(msg, sizeof msg,
-                   "[I2C %s] st=%s err=0x%02lx (%s) t=%lums SCL=%d SDA=%d\r\n  -> %s\r\n",
-                   stage, st_str, (unsigned long)err, flags,
-                   (unsigned long)elapsed_ms, scl, sda, hint);
-  if (n > (int)sizeof msg) n = sizeof msg;
-  HAL_UART_Transmit(&hlpuart1, (uint8_t*)msg, n, 100);
+// DMA half full, full, or idle.
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
+  if(huart->Instance != USART2) return;
+  while(rx_last != Size % sizeof(rx_dma)) {
+    parse_byte(rx_dma[rx_last]);
+    rx_bytes++;
+    rx_last = (rx_last + 1) % sizeof(rx_dma);
+  }
+}
+
+// restart reception after error
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+  if(huart->Instance != USART2) return;
+  rx_last = 0;
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
 }
 /* USER CODE END 4 */
 
@@ -851,30 +870,20 @@ static void I2C_Report(const char *stage, HAL_StatusTypeDef st, uint32_t elapsed
 void ESP_reciever(void *argument)
 {
   /* USER CODE BEGIN 5 */
-  motion_data *data = (motion_data *)argument;   // &i2c_buf
-
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
   /* Infinite loop */
   for(;;)
   {
-    const uint32_t PROBE_TIMEOUT = 100, READ_TIMEOUT = 10;
-    uint32_t t0 = HAL_GetTick();
-    HAL_StatusTypeDef st = HAL_I2C_IsDeviceReady(&hi2c1, ESP_SLAVE_ADDR, 10, PROBE_TIMEOUT);
-
-    if (st == HAL_OK) {
-      t0 = HAL_GetTick();
-      st = HAL_I2C_Master_Receive(&hi2c1, ESP_SLAVE_ADDR, data->buf, sizeof(data->buf), READ_TIMEOUT);
-      if (st == HAL_OK) {
-        HAL_UART_Transmit(&hlpuart1, "good", 4, 100);
-        osMessageQueuePut(ESP_Queue, data, 0, 0);   // queue copies the packet
-      } else {
-        I2C_Report("read", st, HAL_GetTick() - t0, READ_TIMEOUT);
-        osDelay(200);   // throttle error spam
-      }
-    } else {
-      I2C_Report("probe", st, HAL_GetTick() - t0, PROBE_TIMEOUT);
-      osDelay(200);     // throttle error spam
-    }
-    osDelay(1);
+    osDelay(1000);
+    char line[129];
+    imu_msg_t m = rx_latest;
+    int len = snprintf(line, sizeof(line), "bytes=%lu good=%lu bad=%lu id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
+      rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+      HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+      rx_bytes = rx_good = rx_bad = 0;
+      // m.accel_x, m.accel_y, m.accel_z,
+      // m.gyro_x, m.gyro_y, m.gyro_z,
+      // m.mag_x, m.mag_y);
   }
   /* USER CODE END 5 */
 }
@@ -889,30 +898,30 @@ void ESP_reciever(void *argument)
 void comp_trans(void *argument)
 {
   /* USER CODE BEGIN comp_trans */
-  motion_data *pkt = (motion_data *)argument;   // &data
+  imu_msg_t msg;
 
-  kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
-  kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
+  // kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
+  // kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
 
-  snare.data = (const int16_t *)snare;
-  snare.len  = snare_len / 2;
+  // snare.data = (const int16_t *)snare;
+  // snare.len  = snare_len / 2;
 
-  closed_hat.data = (const int16_t *)closed_hat;
-  closed_hat.len = closed_hat_len / 2;
+  // closed_hat.data = (const int16_t *)closed_hat;
+  // closed_hat.len = closed_hat_len / 2;
 
-  mid_tom.data = (const int16_t *)mid_tom;
-  mid_tom.len = mid_tom_len / 2;
+  // mid_tom.data = (const int16_t *)mid_tom;
+  // mid_tom.len = mid_tom_len / 2;
 
-  crash.data = (const int16_t *)crash;
-  crash.len = crash_len / 2;
+  // crash.data = (const int16_t *)crash;
+  // crash.len = crash_len / 2;
   /* Infinite loop */
   for(;;)
   {
-    HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)kick.data, kick.len);
+  //  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)kick.data, kick.len);
     // Blocks until a packet arrives, so lower-priority ESPRead gets CPU time
-    if (osMessageQueueGet(ESP_Queue, pkt, NULL, osWaitForever) == osOK)
+    if (osMessageQueueGet(imuQueue, &msg, NULL, osWaitForever) == osOK)
     {
-      // TODO: compute + drive the DAC from pkt->buf
+      __NOP(); // process imu message
     }
   }
   /* USER CODE END comp_trans */

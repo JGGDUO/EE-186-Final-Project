@@ -7,7 +7,7 @@
 #include <Adafruit_MPU6050.h>
 
 // variables
-uint8_t BROADCAST[] = {0x20, 0x50, 0x0D, 0x4E, 0xD3, 0x40}; // receiver MAC 20:50:0d:4e:d3:40
+uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 // struct __attribute__((packed)) Payload {
 //   uint8_t id;
 //   uint32_t sequence;
@@ -19,8 +19,8 @@ uint8_t BROADCAST[] = {0x20, 0x50, 0x0D, 0x4E, 0xD3, 0x40}; // receiver MAC 20:5
 typedef struct struct_message
 {
   char id = 0;
-  float ax, ay, az;
-  float gx, gy, gz;
+  int16_t ax, ay, az;
+  int16_t gx, gy, gz;
 } struct_message;
 
 // Create a struct_message called myData
@@ -83,13 +83,15 @@ void loop()
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
 
-  myData.ax = a.acceleration.x;
-  myData.ay = a.acceleration.y;
-  myData.az = a.acceleration.z;
+  const float A = 2048.0f / SENSORS_GRAVITY_STANDARD; // 16G range, 16-bit signed integer
+  myData.ax = lroundf(a.acceleration.x * A);
+  myData.ay = lroundf(a.acceleration.y * A);
+  myData.az = lroundf(a.acceleration.z * A);
 
-  myData.gx = g.gyro.x;
-  myData.gy = g.gyro.y;
-  myData.gz = g.gyro.z;
+  const float G = 16.4f / SENSORS_DPS_TO_RADS; // 2000 deg/s range, 16-bit signed integer
+  myData.gx = lroundf(g.gyro.x * G);
+  myData.gy = lroundf(g.gyro.y * G);
+  myData.gz = lroundf(g.gyro.z * G);
 
   // Send message via ESP-NOW
   esp_err_t result = esp_now_send(BROADCAST, (uint8_t *)&myData, sizeof(myData));
