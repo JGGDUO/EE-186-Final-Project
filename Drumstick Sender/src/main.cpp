@@ -7,7 +7,7 @@
 #include <Adafruit_MPU6050.h>
 
 // variables
-uint8_t BROADCAST[] = {0xB4, 0xBF, 0xE9, 0x6B, 0x15, 0x70};
+uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 // struct __attribute__((packed)) Payload {
 //   uint8_t id;
 //   uint32_t sequence;
