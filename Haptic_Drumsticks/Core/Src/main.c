@@ -948,6 +948,17 @@ void comp_trans(void *argument)
 
   // crash.data = (const int16_t *)crash;
   // crash.len = crash_len / 2;
+
+  // We have to caluclate the difference between min and max of our bias
+  // By checking it we avoid having a huge drift which can impact which zones we are hitting
+  int32_t max_gz = -32768;
+  int32_t min_gz = 32768;
+  int32_t max_gx = -32768;
+  int32_t min_gx = 32768;
+  int32_t max_gy = -32768;
+  int32_t min_gy = 32768;
+
+  // Calculating sum in order to find average of our values
   int32_t ouput_counter = 0;
   int32_t sum_ax = 0;
   int32_t sum_ay = 0;
@@ -955,8 +966,10 @@ void comp_trans(void *argument)
   int32_t sum_gx = 0;
   int32_t sum_gy = 0;
   int32_t sum_gz = 0;
-  int32_t times = 100;
+  int16_t bias_times = 100;
+  int16_t calib_counter = 100;
   bool calib = false;
+  bool bias = false;
   /* Infinite loop */
   for (;;)
   {
@@ -972,28 +985,95 @@ void comp_trans(void *argument)
         HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
       }
       ouput_counter ++;*/
-      if (times > 0)
+      // Gyro Biasing (Flat on Table)
+      if (bias_times > 0)
+      {
+        sum_gx += msg.gx;
+        sum_gy += msg.gy;
+        sum_gz += msg.gz;
+        if (msg.gx < min_gx)
+        {
+          min_gx = msg.gx;
+        }
+        if (msg.gx > max_gx)
+        {
+          max_gx = msg.gx;
+        }
+        if (msg.gy < min_gy)
+        {
+          min_gy = msg.gy;
+        }
+        if (msg.gy > max_gy)
+        {
+          max_gy = msg.gy;
+        }
+        if (msg.gz < min_gz)
+        {
+          min_gz = msg.gz;
+        }
+        if (msg.gz > max_gz)
+        {
+          max_gz = msg.gz;
+        }
+
+        bias_times--;
+        bias = true;
+      }
+
+      // Gyro Bias and Calibration will be split in two parts, since our hand
+      // has slight movements that will mess up our gyro bias over time
+      // Gyro Bias sticks resting on flat surface
+      if (bias && bias_times == 0)
+      {
+        int32_t diff_gy = max_gy - min_gy;
+        int32_t diff_gx = max_gx - min_gx;
+        int32_t diff_gz = max_gz - min_gz;
+        if ((diff_gx <= 50 && diff_gy <= 50 && diff_gz <= 50))
+        {
+          updated.g_x = (sum_gx / 100.0f);
+          updated.g_y = (sum_gy / 100.0f);
+          updated.g_z = (sum_gz / 100.0f);
+          calib = true;
+          bias = false;
+        } else {
+          sum_gx = 0;
+          sum_gy = 0;
+          sum_gz = 0;
+          bias_times = 100;
+          char line[129];
+          int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
+          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+
+        }
+        max_gx = -32768;
+        max_gy = -32768;
+        max_gz = -32768;
+        min_gx = 32768;
+        min_gy = 32768;
+        min_gz = 32768;
+
+        sum_ax = 0;
+        sum_ay = 0;
+        sum_az = 0;
+        calib_counter = 100;
+      }
+      // Check if we haven't calibrated to begin summing
+      if (calib && calib_counter > 0)
       {
         sum_ax += msg.ax;
         sum_ay += msg.ay;
         sum_az += msg.az;
-        sum_gx += msg.gx;
-        sum_gy += msg.gy;
-        sum_gz += msg.gz;
-        times--;
+        calib_counter--;
       }
-      if (!calib && times == 0)
+
+      if (calib && calib_counter == 0)
       {
-        updated.g_x = (sum_gx / 100.0f);
-        updated.g_y = (sum_gy / 100.0f);
-        updated.g_z = (sum_gz / 100.0f);
+        // 57.2958 helps convert our value from rad to degrees
+        // Fix this line below use constant variables to make it easy
         float avg_ax = (sum_ax / 100.0f);
         float avg_ay = (sum_ay / 100.0f);
         float avg_az = (sum_az / 100.0f);
 
-        // 57.2958 helps convert our value from rad to degrees
-
-        // Fix this line below use constant variables to make it easy
         updated.pitch = atan2f(-avg_ax, sqrtf(powf(avg_ay, 2.0f) + powf(avg_az, 2.0f))) * 57.2958f;
         updated.roll = atan2f(avg_ay, avg_az) * 57.2958;
         updated.yaw = 0;
@@ -1002,10 +1082,10 @@ void comp_trans(void *argument)
         updated.id = msg.id;
         char line[129];
         int len = snprintf(line, sizeof(line), "id=%d bias=(%d,%d,%d) pitch = %d roll = %d yaw = %d)\r\n",
-                           updated.id, (int)(updated.g_x*10), (int)(updated.g_y*10), (int)(updated.g_z * 10), 
-                           (int)(updated.pitch*10), (int)(updated.roll*10), (int)(updated.yaw*10));
+                           updated.id, (int)(updated.g_x * 10), (int)(updated.g_y * 10), (int)(updated.g_z * 10),
+                           (int)(updated.pitch * 10), (int)(updated.roll * 10), (int)(updated.yaw * 10));
         HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-        calib = true;
+        calib = false;
       }
     }
   }
