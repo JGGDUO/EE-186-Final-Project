@@ -8,6 +8,10 @@
 
 // variables
 uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
+
+// Sample/send period. FreeRTOS tick is 1 ms, so use a whole number of ms.
+const uint32_t SAMPLE_PERIOD_MS = 2; // 2 ms -> 500 Hz
+
 // struct __attribute__((packed)) Payload {
 //   uint8_t id;
 //   uint32_t sequence;
@@ -21,7 +25,7 @@ typedef struct struct_message
   char id = 0;
   int16_t ax, ay, az;
   int16_t gx, gy, gz;
-} struct_message;
+} struct_message; // 14 bytes (1 pad after id)
 
 // Create a struct_message called myData
 struct_message myData;
@@ -41,6 +45,7 @@ void setup(){
   delay(2000);
 
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
+  Wire.setClock(400000); // 400 kHz fast-mode I2C: IMU read ~0.4 ms instead of ~1.6 ms
 
   if(!mpu.begin())
   {
@@ -79,16 +84,21 @@ void setup(){
 
 void loop()
 {
-  // Set values to send
+  // Fixed-rate timing: wake every SAMPLE_PERIOD_MS measured from the last wake,
+  // so the read/send time doesn't add to the period (unlike delay()).
+  static TickType_t lastWake = xTaskGetTickCount();
+  vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(SAMPLE_PERIOD_MS));
+
+  // Read the IMU
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
 
+  // Build the packet
   const float A = 2048.0f / SENSORS_GRAVITY_STANDARD; // 16G range, 16-bit signed integer
+  const float G = 16.4f / SENSORS_DPS_TO_RADS;        // 2000 deg/s range, 16-bit signed integer
   myData.ax = lroundf(a.acceleration.x * A);
   myData.ay = lroundf(a.acceleration.y * A);
   myData.az = lroundf(a.acceleration.z * A);
-
-  const float G = 16.4f / SENSORS_DPS_TO_RADS; // 2000 deg/s range, 16-bit signed integer
   myData.gx = lroundf(g.gyro.x * G);
   myData.gy = lroundf(g.gyro.y * G);
   myData.gz = lroundf(g.gyro.z * G);
@@ -99,5 +109,4 @@ void loop()
   if (result != ESP_OK) {
     Serial.println("Error sending the data");
   }
-  delay(10);
 }

@@ -24,17 +24,23 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include "drum_samples.h"
+#include <math.h>
+#include <string.h>
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t;
+typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t; // must match ESP sender (14 bytes)
 
 typedef struct { const int16_t *data; uint32_t len; } drum_t;
-// drum_t kick, snare, closed_hat, mid_tom, crash;
+drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 
 typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
+
+typedef struct { float qw, qx, qy, qz; } q_t;
+
+typedef struct { float x, y, z; } vec3_t;
 
 /* USER CODE END PTD */
 
@@ -84,7 +90,6 @@ static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
-static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -832,7 +837,6 @@ static void parse_byte(uint8_t byte) {
             break;
     case 3: if (byte == sum) {
       osMessageQueuePut(imuQueue, buf, 0, 0);
-      rx_latest = *(imu_msg_t *)buf;
       rx_good++;
     } else {
       rx_bad++;
@@ -841,6 +845,167 @@ static void parse_byte(uint8_t byte) {
     break;
   }
 }
+
+// Hamilton product a ⊗ b: the rotation b applied first, then a.
+static q_t hamilton_product(q_t a, q_t b) {
+  q_t r;
+  r.qw = a.qw * b.qw - a.qx * b.qx - a.qy * b.qy - a.qz * b.qz;
+  r.qx = a.qw * b.qx + a.qx * b.qw + a.qy * b.qz - a.qz * b.qy;
+  r.qy = a.qw * b.qy - a.qx * b.qz + a.qy * b.qw + a.qz * b.qx;
+  r.qz = a.qw * b.qz + a.qx * b.qy - a.qy * b.qx + a.qz * b.qw;
+  return r;
+}
+
+// Update the quartenion based on the angular velocity
+static void update_quarternion(q_t *q, float gx, float gy, float gz) {
+  const float dt = 1.0f / 500.0f; // 500 Hz sample rate (1.0f, not 1: 1/500 in ints is 0)
+
+  float dqx = 0.5f * gx * dt;
+  float dqy = 0.5f * gy * dt;
+  float dqz = 0.5f * gz * dt;
+
+  float v2 = dqx * dqx + dqy * dqy + dqz * dqz;
+  float alpha = (v2 < 1.0f) ? sqrtf(1.0f - v2) : 0.0f;
+
+  q_t dq = {.qw = alpha, .qx = dqx, .qy = dqy, .qz = dqz};
+
+  q_t r = hamilton_product(*q, dq);
+
+  float n = sqrtf(r.qw * r.qw + r.qx * r.qx + r.qy * r.qy + r.qz * r.qz);
+  if (n > 0.0f) {
+    r.qw /= n; r.qx /= n; r.qy /= n; r.qz /= n;
+  }
+
+  *q = r;
+}
+
+// Mahony filter gains
+#define MAHONY_KP 1.0f   // proportional: how hard to pull toward the accel's gravity (higher = faster, noisier)
+#define MAHONY_KI 0.02f  // integral: learns and cancels a constant gyro bias (0 to disable)
+
+// Zero-velocity update (ZUPT) thresholds: when the stick is still, force velocity to 0
+#define ZUPT_GYRO_THRESH   0.1f   // rad/s (~6 deg/s): below this = not rotating
+#define ZUPT_ACCEL_THRESH  0.5f   // m/s²: |accel| this close to 1 g = no motion
+#define ZUPT_SAMPLES       50     // consecutive still samples needed (50 × 2 ms = 100 ms)
+
+// Mahony complementary filter: corrects the gyro's roll/pitch drift using the
+// accelerometer's measurement of gravity, then integrates with update_quarternion.
+static void mahony_update(q_t *q, vec3_t *e_int,
+                          float gx, float gy, float gz,
+                          float ax, float ay, float az) {
+  const float dt = 1.0f / 500.0f; // 500 Hz sample rate
+  const float G  = 9.80665f;
+
+  float a_norm = sqrtf(ax * ax + ay * ay + az * az);
+
+  // Only trust the accelerometer when it reads close to 1 g. During a swing or
+  if (a_norm > 0.8f * G && a_norm < 1.2f * G) {
+    // Measured "up" direction in the body frame (unit vector)
+    ax /= a_norm; ay /= a_norm; az /= a_norm;
+
+    // Estimated "up" direction in the body frame from the current q:
+    // world (0,0,1) rotated into the body frame (third row of the rotation matrix)
+    float vx = 2.0f * (q->qx * q->qz - q->qw * q->qy);
+    float vy = 2.0f * (q->qw * q->qx + q->qy * q->qz);
+    float vz = 1.0f - 2.0f * (q->qx * q->qx + q->qy * q->qy);
+
+    // Error = measured × estimated: the axis (and amount) to rotate to line them up
+    float ex = ay * vz - az * vy;
+    float ey = az * vx - ax * vz;
+    float ez = ax * vy - ay * vx;
+
+    // Integral term: accumulates a constant gyro bias and cancels it
+    if (MAHONY_KI > 0.0f) {
+      e_int->x += MAHONY_KI * ex * dt;
+      e_int->y += MAHONY_KI * ey * dt;
+      e_int->z += MAHONY_KI * ez * dt;
+    }
+
+    // Proportional term: nudge the rotation rate toward the gravity direction
+    gx += MAHONY_KP * ex;
+    gy += MAHONY_KP * ey;
+    gz += MAHONY_KP * ez;
+  }
+
+  // The bias estimate is applied even when the accelerometer is skipped
+  gx += e_int->x;
+  gy += e_int->y;
+  gz += e_int->z;
+
+  // Integrate the corrected rates (also re-normalizes q)
+  update_quarternion(q, gx, gy, gz);
+}
+
+// Rotate a body-frame acceleration (the stick's own axes) into the world frame
+// g: local gravity magnitude (m/s²) to subtract from world z, from calibration
+static vec3_t normalise_acceleration(const q_t *q, float ax, float ay, float az, float g) {
+  // Squares
+  float qx_qx = q->qx * q->qx;
+  float qy_qy = q->qy * q->qy;
+  float qz_qz = q->qz * q->qz;
+
+  // Cross products
+  float qx_qy = q->qx * q->qy;
+  float qx_qz = q->qx * q->qz;
+  float qy_qz = q->qy * q->qz;
+  float qw_qx = q->qw * q->qx;
+  float qw_qy = q->qw * q->qy;
+  float qw_qz = q->qw * q->qz;
+
+  vec3_t aw;
+  aw.x = (1.0f - 2.0f * (qy_qy + qz_qz)) * ax
+       + 2.0f * (qx_qy - qw_qz) * ay
+       + 2.0f * (qx_qz + qw_qy) * az;
+
+  aw.y = 2.0f * (qx_qy + qw_qz) * ax
+       + (1.0f - 2.0f * (qx_qx + qz_qz)) * ay
+       + 2.0f * (qy_qz - qw_qx) * az;
+
+  aw.z = (2.0f * (qx_qz - qw_qy) * ax
+       + 2.0f * (qy_qz + qw_qx) * ay
+       + (1.0f - 2.0f * (qx_qx + qy_qy)) * az) - g;
+
+  return aw;
+}
+
+// Starting orientation from a measured gravity vector (body frame, any length):
+// the shortest rotation that turns the measured "up" onto world +z.
+// Sets roll and pitch; yaw is 0 (gravity has no heading information).
+static q_t quat_from_gravity(const vec3_t *a) {
+  float n = sqrtf(a->x * a->x + a->y * a->y + a->z * a->z);
+  if (n <= 0.0f) return (q_t){.qw = 1.0f};          // no data: identity
+
+  float ux = a->x / n, uy = a->y / n, uz = a->z / n; // unit "up" in body frame
+
+  // Upside down (up = -z): any 180° turn about a horizontal axis works
+  if (uz < -0.9999f) return (q_t){.qw = 0.0f, .qx = 1.0f};
+
+  // q = (1 + u·z, u × z), normalized; with z = (0,0,1): u × z = (uy, -ux, 0)
+  q_t q = {.qw = 1.0f + uz, .qx = uy, .qy = -ux, .qz = 0.0f};
+  float qn = sqrtf(q.qw * q.qw + q.qx * q.qx + q.qy * q.qy);
+  q.qw /= qn; q.qx /= qn; q.qy /= qn;
+  return q;
+}
+
+// Trapezoidal integration of acceleration into velocity over one sample:
+static void integrate_acceleration(const vec3_t *a_lin, const vec3_t *a_prev, vec3_t *vel) {
+  const float dt = 1.0f / 500.0f; // 500 Hz sample rate
+
+  vel->x += 0.5f * (a_prev->x + a_lin->x) * dt;
+  vel->y += 0.5f * (a_prev->y + a_lin->y) * dt;
+  vel->z += 0.5f * (a_prev->z + a_lin->z) * dt;
+}
+
+// Trapezoidal integration of velocity into position over one sample:
+static void integrate_velocity(const vec3_t *v, const vec3_t *v_prev, vec3_t *pos) {
+  const float dt = 1.0f / 500.0f; // 500 Hz sample rate
+
+  pos->x += 0.5f * (v_prev->x + v->x) * dt;
+  pos->y += 0.5f * (v_prev->y + v->y) * dt;
+  pos->z += 0.5f * (v_prev->z + v->z) * dt;
+}
+
+
 
 // DMA half full, full, or idle.
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
@@ -870,20 +1035,17 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
 void ESP_reciever(void *argument)
 {
   /* USER CODE BEGIN 5 */
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
+  // Start UART reception. From here on the hardware does the intake: DMA fills
+  // rx_dma in a circle and HAL_UARTEx_RxEventCallback parses each frame into imuQueue.
+  if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) != HAL_OK) {
+    Error_Handler();
+  }
   /* Infinite loop */
   for(;;)
   {
+    // Nothing to do here: reception runs in the interrupt. The task just sleeps.
+    // rx_bytes / rx_good / rx_bad keep counting and can be watched in the debugger.
     osDelay(1000);
-    char line[129];
-    imu_msg_t m = rx_latest;
-    int len = snprintf(line, sizeof(line), "bytes=%lu good=%lu bad=%lu id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
-      rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
-      HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-      rx_bytes = rx_good = rx_bad = 0;
-      // m.accel_x, m.accel_y, m.accel_z,
-      // m.gyro_x, m.gyro_y, m.gyro_z,
-      // m.mag_x, m.mag_y);
   }
   /* USER CODE END 5 */
 }
@@ -898,30 +1060,128 @@ void ESP_reciever(void *argument)
 void comp_trans(void *argument)
 {
   /* USER CODE BEGIN comp_trans */
-  imu_msg_t msg;
+  imu_msg_t msg; // filled in by osMessageQueueGet below
 
-  // kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
-  // kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
+  // Start at the identity quaternion (no rotation). Declared above the loop so
+  // the orientation carries over from one packet to the next.
+  /*
+  Resetting these back to zero is how calibration mode would work add a function here
+  */
+  q_t quartenion = {.qw = 1.0f, .qx = 0.0f, .qy = 0.0f, .qz = 0.0f};
 
-  // snare.data = (const int16_t *)snare;
-  // snare.len  = snare_len / 2;
+  // Previous world-frame acceleration (m/s²), from the last loop iteration
+  vec3_t accel_prev = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
 
-  // closed_hat.data = (const int16_t *)closed_hat;
-  // closed_hat.len = closed_hat_len / 2;
+  // Previous world-frame velocity (m/s), from the last loop iteration
+  vec3_t vel = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
 
-  // mid_tom.data = (const int16_t *)mid_tom;
-  // mid_tom.len = mid_tom_len / 2;
+  // Previous world-frame position (m), from the last loop iteration
+  vec3_t pos = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
 
-  // crash.data = (const int16_t *)crash;
-  // crash.len = crash_len / 2;
+  // Counts packets between position prints
+  uint32_t print_count = 0;
+
+  // Mahony filter integral term (gyro bias estimate, rad/s)
+  vec3_t mahony_e_int = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
+
+  // Consecutive "still" samples seen, for the zero-velocity reset
+  uint32_t still_count = 0;
+
+  // Sensor corrections (fixed defaults; no calibration step)
+  vec3_t gyro_bias = {0};         // gyro reading at rest, subtracted from every sample
+  float  g_local   = 9.80665f;    // gravity magnitude as THIS sensor measures it
+
+  // ---- One-time setup (runs once when the task starts) ----
+  // Sample pointers. Named drum_* so they don't clash with the kick/snare/...
+  // arrays declared in drum_samples.h.
+  drum_kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
+  drum_kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
+
+  drum_snare.data = (const int16_t *)snare;
+  drum_snare.len  = snare_len / 2;
+
+  drum_closed_hat.data = (const int16_t *)closed_hat;
+  drum_closed_hat.len  = closed_hat_len / 2;
+
+  drum_mid_tom.data = (const int16_t *)mid_tom;
+  drum_mid_tom.len  = mid_tom_len / 2;
+
+  drum_crash.data = (const int16_t *)crash;
+  drum_crash.len  = crash_len / 2;
+
   /* Infinite loop */
   for(;;)
   {
-  //  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)kick.data, kick.len);
     // Blocks until a packet arrives, so lower-priority ESPRead gets CPU time
     if (osMessageQueueGet(imuQueue, &msg, NULL, osWaitForever) == osOK)
     {
-      __NOP(); // process imu message
+      // ---- Per packet: convert this packet's raw counts ----
+      // Radians per second (±2000 dps range: 16.4 counts per deg/s, then deg -> rad)
+      const float GYRO_RAD_PER_COUNT = (1.0f / 16.4f) * (3.14159265f / 180.0f);
+      float gx_rad_s = msg.gx * GYRO_RAD_PER_COUNT;
+      float gy_rad_s = msg.gy * GYRO_RAD_PER_COUNT;
+      float gz_rad_s = msg.gz * GYRO_RAD_PER_COUNT;
+
+      // Meters per second squared (±16 g range: 2048 counts per g)
+      float ax_ms2 = msg.ax / 2048.0f * 9.80665f;
+      float ay_ms2 = msg.ay / 2048.0f * 9.80665f;
+      float az_ms2 = msg.az / 2048.0f * 9.80665f;
+
+      // Remove the gyro bias so "still" really reads ~0 rad/s
+      gx_rad_s -= gyro_bias.x;
+      gy_rad_s -= gyro_bias.y;
+      gz_rad_s -= gyro_bias.z;
+
+      // (Mahony filter) so roll/pitch don't drift. Updates quartenion in place.
+      mahony_update(&quartenion, &mahony_e_int,
+                    gx_rad_s, gy_rad_s, gz_rad_s,
+                    ax_ms2, ay_ms2, az_ms2);
+
+      // Rotate this packet's acceleration into the world frame (m/s²)
+      vec3_t a_world = normalise_acceleration(&quartenion, ax_ms2, ay_ms2, az_ms2, g_local);
+
+      // Reset parameters when still to prevent drift
+      float g_mag = sqrtf(gx_rad_s * gx_rad_s + gy_rad_s * gy_rad_s + gz_rad_s * gz_rad_s);
+      float a_mag = sqrtf(ax_ms2 * ax_ms2 + ay_ms2 * ay_ms2 + az_ms2 * az_ms2);
+
+      if (g_mag < ZUPT_GYRO_THRESH && fabsf(a_mag - g_local) < ZUPT_ACCEL_THRESH) {
+        if (still_count < ZUPT_SAMPLES) still_count++;
+      } else {
+        still_count = 0;
+      }
+
+      if (still_count >= ZUPT_SAMPLES) {
+        // Still for 100 ms: velocity is exactly zero and position stays frozen.
+        // This throws away all the drift built up since the last reset.
+        vel = (vec3_t){0};
+        accel_prev = (vec3_t){0};
+      } else {
+        vec3_t old_v = vel;  // copy before vel is updated in place
+
+        integrate_acceleration(&accel_prev, &a_world, &vel);
+
+        integrate_velocity(&vel, &old_v, &pos);
+
+        // Save the old acceleration
+        accel_prev = a_world;
+      }
+
+      // Print position every 50 packets (10 Hz at 500 Hz). Printing every packet
+      // would take ~4 ms per line at 115200 baud, longer than the 2 ms between
+      // packets, so the queue would overflow.
+      // Printed as integer millimetres: newlib-nano's printf has no %f by default.
+      if (++print_count >= 50) {
+        print_count = 0;
+        char line[64];
+        int len = snprintf(line, sizeof(line), "pos_mm=(%ld,%ld,%ld)\r\n",
+          (long)(pos.x * 1000.0f), (long)(pos.y * 1000.0f), (long)(pos.z * 1000.0f));
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+      }
+
+      // TODO: hit detection using a_world, then start playback, e.g.
+      // HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)drum_kick.data, drum_kick.len);
+      (void)a_world;   // silence unused-variable warning until it's used
+      __NOP(); // breakpoint spot: inspect msg and the converted values here
     }
   }
   /* USER CODE END comp_trans */
