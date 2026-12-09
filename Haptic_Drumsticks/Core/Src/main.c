@@ -1,20 +1,20 @@
 /* USER CODE BEGIN Header */
 /**
-  ******************************************************************************
-  * @file           : main.c
-  * @brief          : Main program body
-  ******************************************************************************
-  * @attention
-  *
-  * Copyright (c) 2026 STMicroelectronics.
-  * All rights reserved.
-  *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
-  ******************************************************************************
-  */
+ ******************************************************************************
+ * @file           : main.c
+ * @brief          : Main program body
+ ******************************************************************************
+ * @attention
+ *
+ * Copyright (c) 2026 STMicroelectronics.
+ * All rights reserved.
+ *
+ * This software is licensed under terms that can be found in the LICENSE file
+ * in the root directory of this software component.
+ * If no LICENSE file comes with this software, it is provided AS-IS.
+ *
+ ******************************************************************************
+ */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
@@ -23,18 +23,38 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include <math.h>
+#include <stdbool.h>
 #include "drum_samples.h"
-
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t;
+typedef struct
+{
+  char id;
+  int16_t ax, ay, az, gx, gy, gz;
+} imu_msg_t;
+// g_x, g_y, g_z are bias values that make sure to get rid of any noise from imu gyro
+typedef struct
+{
+  char id;
+  float pitch, yaw, roll, g_x, g_y, g_z;
+} imu_calib;
 
-typedef struct { const int16_t *data; uint32_t len; } drum_t;
+typedef struct
+{
+  const int16_t *data;
+  uint32_t len;
+} drum_t;
 // drum_t kick, snare, closed_hat, mid_tom, crash;
 
-typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
+typedef struct
+{
+  uint8_t drum;
+  uint8_t velocity;
+  char id;
+} hit_t;
 
 /* USER CODE END PTD */
 
@@ -68,22 +88,22 @@ TIM_HandleTypeDef htim6;
 /* Definitions for ESPRead */
 osThreadId_t ESPReadHandle;
 const osThreadAttr_t ESPRead_attributes = {
-  .name = "ESPRead",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
+    .name = "ESPRead",
+    .stack_size = 512 * 4,
+    .priority = (osPriority_t)osPriorityNormal,
 };
 /* Definitions for compute_trans */
 osThreadId_t compute_transHandle;
 const osThreadAttr_t compute_trans_attributes = {
-  .name = "compute_trans",
-  .stack_size = 512 * 4,
-  .priority = (osPriority_t) osPriorityAboveNormal,
+    .name = "compute_trans",
+    .stack_size = 512 * 4,
+    .priority = (osPriority_t)osPriorityAboveNormal,
 };
 /* USER CODE BEGIN PV */
 static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
-static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+static volatile uint32_t rx_bytes, rx_good, rx_bad; // debug counters
 static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
@@ -112,9 +132,9 @@ void comp_trans(void *argument);
 /* USER CODE END 0 */
 
 /**
-  * @brief  The application entry point.
-  * @retval int
-  */
+ * @brief  The application entry point.
+ * @retval int
+ */
 int main(void)
 {
 
@@ -207,24 +227,24 @@ int main(void)
 }
 
 /**
-  * @brief System Clock Configuration
-  * @retval None
-  */
+ * @brief System Clock Configuration
+ * @retval None
+ */
 void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Configure the main internal regulator output voltage
-  */
+   */
   if (HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1_BOOST) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
+   * in the RCC_OscInitTypeDef structure.
+   */
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_MSI;
   RCC_OscInitStruct.MSIState = RCC_MSI_ON;
   RCC_OscInitStruct.MSICalibrationValue = 0;
@@ -242,9 +262,8 @@ void SystemClock_Config(void)
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+   */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
@@ -257,16 +276,16 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief Peripherals Common Clock Configuration
-  * @retval None
-  */
+ * @brief Peripherals Common Clock Configuration
+ * @retval None
+ */
 void PeriphCommonClock_Config(void)
 {
   RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the peripherals clock
-  */
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_SAI1|RCC_PERIPHCLK_ADC;
+   */
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_SAI1 | RCC_PERIPHCLK_ADC;
   PeriphClkInit.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLLSAI1;
   PeriphClkInit.AdcClockSelection = RCC_ADCCLKSOURCE_PLLSAI1;
   PeriphClkInit.PLLSAI1.PLLSAI1Source = RCC_PLLSOURCE_MSI;
@@ -275,7 +294,7 @@ void PeriphCommonClock_Config(void)
   PeriphClkInit.PLLSAI1.PLLSAI1P = RCC_PLLP_DIV4;
   PeriphClkInit.PLLSAI1.PLLSAI1Q = RCC_PLLQ_DIV2;
   PeriphClkInit.PLLSAI1.PLLSAI1R = RCC_PLLR_DIV8;
-  PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_SAI1CLK|RCC_PLLSAI1_ADC1CLK;
+  PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_SAI1CLK | RCC_PLLSAI1_ADC1CLK;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
@@ -283,10 +302,10 @@ void PeriphCommonClock_Config(void)
 }
 
 /**
-  * @brief ADC1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief ADC1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_ADC1_Init(void)
 {
 
@@ -301,7 +320,7 @@ static void MX_ADC1_Init(void)
   /* USER CODE END ADC1_Init 1 */
 
   /** Common config
-  */
+   */
   hadc1.Instance = ADC1;
   hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV1;
   hadc1.Init.Resolution = ADC_RESOLUTION_12B;
@@ -323,7 +342,7 @@ static void MX_ADC1_Init(void)
   }
 
   /** Configure Regular Channel
-  */
+   */
   sConfig.Channel = ADC_CHANNEL_1;
   sConfig.Rank = ADC_REGULAR_RANK_1;
   sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
@@ -337,14 +356,13 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
-
 }
 
 /**
-  * @brief DAC1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief DAC1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_DAC1_Init(void)
 {
 
@@ -359,7 +377,7 @@ static void MX_DAC1_Init(void)
   /* USER CODE END DAC1_Init 1 */
 
   /** DAC Initialization
-  */
+   */
   hdac1.Instance = DAC1;
   if (HAL_DAC_Init(&hdac1) != HAL_OK)
   {
@@ -367,7 +385,7 @@ static void MX_DAC1_Init(void)
   }
 
   /** DAC channel OUT1 config
-  */
+   */
   sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
   sConfig.DAC_Trigger = DAC_TRIGGER_T6_TRGO;
   sConfig.DAC_HighFrequency = DAC_HIGH_FREQUENCY_INTERFACE_MODE_ABOVE_80MHZ;
@@ -381,14 +399,13 @@ static void MX_DAC1_Init(void)
   /* USER CODE BEGIN DAC1_Init 2 */
 
   /* USER CODE END DAC1_Init 2 */
-
 }
 
 /**
-  * @brief I2C1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief I2C1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_I2C1_Init(void)
 {
 
@@ -414,14 +431,14 @@ static void MX_I2C1_Init(void)
   }
 
   /** Configure Analogue filter
-  */
+   */
   if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Configure Digital filter
-  */
+   */
   if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
   {
     Error_Handler();
@@ -429,14 +446,13 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
-
 }
 
 /**
-  * @brief LPUART1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief LPUART1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_LPUART1_UART_Init(void)
 {
 
@@ -477,14 +493,13 @@ static void MX_LPUART1_UART_Init(void)
   /* USER CODE BEGIN LPUART1_Init 2 */
 
   /* USER CODE END LPUART1_Init 2 */
-
 }
 
 /**
-  * @brief USART2 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief USART2 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_USART2_UART_Init(void)
 {
 
@@ -525,14 +540,13 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
-
 }
 
 /**
-  * @brief SAI1 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief SAI1 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_SAI1_Init(void)
 {
 
@@ -561,14 +575,13 @@ static void MX_SAI1_Init(void)
   /* USER CODE BEGIN SAI1_Init 2 */
 
   /* USER CODE END SAI1_Init 2 */
-
 }
 
 /**
-  * @brief TIM6 Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief TIM6 Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_TIM6_Init(void)
 {
 
@@ -599,12 +612,11 @@ static void MX_TIM6_Init(void)
   /* USER CODE BEGIN TIM6_Init 2 */
 
   /* USER CODE END TIM6_Init 2 */
-
 }
 
 /**
-  * Enable DMA controller clock
-  */
+ * Enable DMA controller clock
+ */
 static void MX_DMA_Init(void)
 {
 
@@ -622,14 +634,13 @@ static void MX_DMA_Init(void)
   /* DMA1_Channel3_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
-
 }
 
 /**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
+ * @brief GPIO Initialization Function
+ * @param None
+ * @retval None
+ */
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -649,7 +660,7 @@ static void MX_GPIO_Init(void)
   HAL_PWREx_EnableVddIO2();
 
   /*Configure GPIO pins : PF0 PF1 PF2 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2;
+  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -665,7 +676,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA5 PA6 PA7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7;
+  GPIO_InitStruct.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -681,15 +692,14 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB2 PB6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_6;
+  GPIO_InitStruct.Pin = GPIO_PIN_2 | GPIO_PIN_6;
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PE7 PE8 PE9 PE10
                            PE11 PE12 PE13 */
-  GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10
-                          |GPIO_PIN_11|GPIO_PIN_12|GPIO_PIN_13;
+  GPIO_InitStruct.Pin = GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -697,7 +707,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PE14 PE15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_14 | GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -713,7 +723,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB12 PB13 PB15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -729,7 +739,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PD8 PD9 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -737,7 +747,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PD14 PD15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_14 | GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -762,8 +772,7 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : PC8 PC9 PC10 PC11
                            PC12 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11
-                          |GPIO_PIN_12;
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -771,7 +780,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA8 PA10 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_10;
+  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_10;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -799,7 +808,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB3 PB4 PB5 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5;
+  GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -820,21 +829,40 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-static void parse_byte(uint8_t byte) {
+static void parse_byte(uint8_t byte)
+{
   static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
-  switch(state) {
-    case 0: if (byte == 0xAA) state = 1; break;
-    case 1: if (byte == 0xFF) {state = 2; n = 0; sum = 0;}
-            else if (byte != 0xAA) state = 0;
-            break;
-    case 2: buf[n++] = byte; sum += byte;
-            if (n == sizeof(buf)) state = 3;
-            break;
-    case 3: if (byte == sum) {
+  switch (state)
+  {
+  case 0:
+    if (byte == 0xAA)
+      state = 1;
+    break;
+  case 1:
+    if (byte == 0xFF)
+    {
+      state = 2;
+      n = 0;
+      sum = 0;
+    }
+    else if (byte != 0xAA)
+      state = 0;
+    break;
+  case 2:
+    buf[n++] = byte;
+    sum += byte;
+    if (n == sizeof(buf))
+      state = 3;
+    break;
+  case 3:
+    if (byte == sum)
+    {
       osMessageQueuePut(imuQueue, buf, 0, 0);
       rx_latest = *(imu_msg_t *)buf;
       rx_good++;
-    } else {
+    }
+    else
+    {
       rx_bad++;
     }
     state = 0;
@@ -843,9 +871,12 @@ static void parse_byte(uint8_t byte) {
 }
 
 // DMA half full, full, or idle.
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
-  if(huart->Instance != USART2) return;
-  while(rx_last != Size % sizeof(rx_dma)) {
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+  if (huart->Instance != USART2)
+    return;
+  while (rx_last != Size % sizeof(rx_dma))
+  {
     parse_byte(rx_dma[rx_last]);
     rx_bytes++;
     rx_last = (rx_last + 1) % sizeof(rx_dma);
@@ -853,8 +884,10 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
 }
 
 // restart reception after error
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
-  if(huart->Instance != USART2) return;
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance != USART2)
+    return;
   rx_last = 0;
   HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
 }
@@ -862,43 +895,44 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
 
 /* USER CODE BEGIN Header_ESP_reciever */
 /**
-  * @brief  Function implementing the ESPRead thread.
-  * @param  argument: Not used
-  * @retval None
-  */
+ * @brief  Function implementing the ESPRead thread.
+ * @param  argument: Not used
+ * @retval None
+ */
 /* USER CODE END Header_ESP_reciever */
 void ESP_reciever(void *argument)
 {
   /* USER CODE BEGIN 5 */
   HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
   /* Infinite loop */
-  for(;;)
+  for (;;)
   {
     osDelay(1000);
     char line[129];
     imu_msg_t m = rx_latest;
     int len = snprintf(line, sizeof(line), "bytes=%lu good=%lu bad=%lu id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
-      rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
-      HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-      rx_bytes = rx_good = rx_bad = 0;
-      // m.accel_x, m.accel_y, m.accel_z,
-      // m.gyro_x, m.gyro_y, m.gyro_z,
-      // m.mag_x, m.mag_y);
+                       rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+    // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+    rx_bytes = rx_good = rx_bad = 0;
+    // m.accel_x, m.accel_y, m.accel_z,
+    // m.gyro_x, m.gyro_y, m.gyro_z,
+    // m.mag_x, m.mag_y);
   }
   /* USER CODE END 5 */
 }
 
 /* USER CODE BEGIN Header_comp_trans */
 /**
-* @brief Function implementing the compute_trans thread.
-* @param argument: Not used
-* @retval None
-*/
+ * @brief Function implementing the compute_trans thread.
+ * @param argument: Not used
+ * @retval None
+ */
 /* USER CODE END Header_comp_trans */
 void comp_trans(void *argument)
 {
   /* USER CODE BEGIN comp_trans */
   imu_msg_t msg;
+  imu_calib updated;
 
   // kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
   // kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
@@ -914,27 +948,78 @@ void comp_trans(void *argument)
 
   // crash.data = (const int16_t *)crash;
   // crash.len = crash_len / 2;
+  int32_t ouput_counter = 0;
+  int32_t sum_ax = 0;
+  int32_t sum_ay = 0;
+  int32_t sum_az = 0;
+  int32_t sum_gx = 0;
+  int32_t sum_gy = 0;
+  int32_t sum_gz = 0;
+  int32_t times = 100;
+  bool calib = false;
   /* Infinite loop */
-  for(;;)
+  for (;;)
   {
-  //  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)kick.data, kick.len);
+    //  HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)kick.data, kick.len);
     // Blocks until a packet arrives, so lower-priority ESPRead gets CPU time
     if (osMessageQueueGet(imuQueue, &msg, NULL, osWaitForever) == osOK)
     {
       __NOP(); // process imu message
+      /*if (ouput_counter % 15 == 0){
+        char line[129];
+        int len = snprintf(line, sizeof(line), "id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
+           msg.id, msg.ax, msg.ay, msg.az, msg.gx, msg.gy, msg.gz);
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+      }
+      ouput_counter ++;*/
+      if (times > 0)
+      {
+        sum_ax += msg.ax;
+        sum_ay += msg.ay;
+        sum_az += msg.az;
+        sum_gx += msg.gx;
+        sum_gy += msg.gy;
+        sum_gz += msg.gz;
+        times--;
+      }
+      if (!calib && times == 0)
+      {
+        updated.g_x = (sum_gx / 100.0f);
+        updated.g_y = (sum_gy / 100.0f);
+        updated.g_z = (sum_gz / 100.0f);
+        float avg_ax = (sum_ax / 100.0f);
+        float avg_ay = (sum_ay / 100.0f);
+        float avg_az = (sum_az / 100.0f);
+
+        // 57.2958 helps convert our value from rad to degrees
+
+        // Fix this line below use constant variables to make it easy
+        updated.pitch = atan2f(-avg_ax, sqrtf(powf(avg_ay, 2.0f) + powf(avg_az, 2.0f))) * 57.2958f;
+        updated.roll = atan2f(avg_ay, avg_az) * 57.2958;
+        updated.yaw = 0;
+        // each drum stick will need to calibrate independently of each other
+        // ideally both are in the same position so similar values when calibrating
+        updated.id = msg.id;
+        char line[129];
+        int len = snprintf(line, sizeof(line), "id=%d bias=(%d,%d,%d) pitch = %d roll = %d yaw = %d)\r\n",
+                           updated.id, (int)(updated.g_x*10), (int)(updated.g_y*10), (int)(updated.g_z * 10), 
+                           (int)(updated.pitch*10), (int)(updated.roll*10), (int)(updated.yaw*10));
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        calib = true;
+      }
     }
   }
   /* USER CODE END comp_trans */
 }
 
 /**
-  * @brief  Period elapsed callback in non blocking mode
-  * @note   This function is called  when TIM2 interrupt took place, inside
-  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
-  * a global variable "uwTick" used as application time base.
-  * @param  htim : TIM handle
-  * @retval None
-  */
+ * @brief  Period elapsed callback in non blocking mode
+ * @note   This function is called  when TIM2 interrupt took place, inside
+ * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+ * a global variable "uwTick" used as application time base.
+ * @param  htim : TIM handle
+ * @retval None
+ */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
@@ -950,9 +1035,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 /**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
+ * @brief  This function is executed in case of error occurrence.
+ * @retval None
+ */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
@@ -965,12 +1050,12 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
+ * @brief  Reports the name of the source file and the source line number
+ *         where the assert_param error has occurred.
+ * @param  file: pointer to the source file name
+ * @param  line: assert_param error line source number
+ * @retval None
+ */
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
