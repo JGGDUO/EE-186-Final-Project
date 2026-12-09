@@ -23,7 +23,9 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
+#include "cmsis_os2.h"
 #include "drum_samples.h"
+#include "stm32l4r5xx.h"
 #include <math.h>
 #include <string.h>
 
@@ -41,6 +43,9 @@ typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
 typedef struct { float qw, qx, qy, qz; } q_t;
 
 typedef struct { float x, y, z; } vec3_t;
+
+// Running sums for averaging g_local at startup
+typedef struct { vec3_t sum; vec3_t gyro_sum; uint32_t count; } g_cal_t;
 
 /* USER CODE END PTD */
 
@@ -880,26 +885,33 @@ static void update_quarternion(q_t *q, float gx, float gy, float gz) {
 }
 
 // Mahony filter gains
-#define MAHONY_KP 1.0f   // proportional: how hard to pull toward the accel's gravity (higher = faster, noisier)
-#define MAHONY_KI 0.02f  // integral: learns and cancels a constant gyro bias (0 to disable)
+#define MAHONY_KP 1.0f
+#define MAHONY_KI 0.02f
 
 // Zero-velocity update (ZUPT) thresholds: when the stick is still, force velocity to 0
-#define ZUPT_GYRO_THRESH   0.1f   // rad/s (~6 deg/s): below this = not rotating
-#define ZUPT_ACCEL_THRESH  0.5f   // m/s²: |accel| this close to 1 g = no motion
-#define ZUPT_SAMPLES       50     // consecutive still samples needed (50 × 2 ms = 100 ms)
+#define ZUPT_GYRO_THRESH   0.1f
+#define ZUPT_ACCEL_THRESH  0.5f 
+#define ZUPT_SAMPLES       50 
+
+// Mahony only corrects when the stick is nearly still
+#define MAHONY_ACCEL_GATE  0.05f 
+#define MAHONY_GYRO_GATE   0.5f 
+
+#define BETA 0.01f // learning curve
 
 // Mahony complementary filter: corrects the gyro's roll/pitch drift using the
 // accelerometer's measurement of gravity, then integrates with update_quarternion.
 static void mahony_update(q_t *q, vec3_t *e_int,
                           float gx, float gy, float gz,
-                          float ax, float ay, float az) {
+                          float ax, float ay, float az, float g) {
   const float dt = 1.0f / 500.0f; // 500 Hz sample rate
-  const float G  = 9.80665f;
 
   float a_norm = sqrtf(ax * ax + ay * ay + az * az);
+  float w_norm = sqrtf(gx * gx + gy * gy + gz * gz);
 
-  // Only trust the accelerometer when it reads close to 1 g. During a swing or
-  if (a_norm > 0.8f * G && a_norm < 1.2f * G) {
+  // Only trust the accelerometer when the stick is nearly still: |a| within a few
+  // percent of g AND barely rotating.
+  if (fabsf(a_norm - g) < MAHONY_ACCEL_GATE * g && w_norm < MAHONY_GYRO_GATE) {
     // Measured "up" direction in the body frame (unit vector)
     ax /= a_norm; ay /= a_norm; az /= a_norm;
 
@@ -968,23 +980,11 @@ static vec3_t normalise_acceleration(const q_t *q, float ax, float ay, float az,
   return aw;
 }
 
-// Starting orientation from a measured gravity vector (body frame, any length):
-// the shortest rotation that turns the measured "up" onto world +z.
-// Sets roll and pitch; yaw is 0 (gravity has no heading information).
-static q_t quat_from_gravity(const vec3_t *a) {
-  float n = sqrtf(a->x * a->x + a->y * a->y + a->z * a->z);
-  if (n <= 0.0f) return (q_t){.qw = 1.0f};          // no data: identity
-
-  float ux = a->x / n, uy = a->y / n, uz = a->z / n; // unit "up" in body frame
-
-  // Upside down (up = -z): any 180° turn about a horizontal axis works
-  if (uz < -0.9999f) return (q_t){.qw = 0.0f, .qx = 1.0f};
-
-  // q = (1 + u·z, u × z), normalized; with z = (0,0,1): u × z = (uy, -ux, 0)
-  q_t q = {.qw = 1.0f + uz, .qx = uy, .qy = -ux, .qz = 0.0f};
-  float qn = sqrtf(q.qw * q.qw + q.qx * q.qx + q.qy * q.qy);
-  q.qw /= qn; q.qx /= qn; q.qy /= qn;
-  return q;
+// Slowly track the gyro bias as it drifts with temperature.
+static void temperature_correction(vec3_t *gyro_bias_out, float raw_gx, float raw_gy, float raw_gz) {
+  gyro_bias_out->x = (1.0f - BETA) * gyro_bias_out->x + BETA * raw_gx;
+  gyro_bias_out->y = (1.0f - BETA) * gyro_bias_out->y + BETA * raw_gy;
+  gyro_bias_out->z = (1.0f - BETA) * gyro_bias_out->z + BETA * raw_gz;
 }
 
 // Trapezoidal integration of acceleration into velocity over one sample:
@@ -1005,7 +1005,47 @@ static void integrate_velocity(const vec3_t *v, const vec3_t *v_prev, vec3_t *po
   pos->z += 0.5f * (v_prev->z + v->z) * dt;
 }
 
+// g_mag: |gyro| (rad/s, bias removed); a_mag: |accel| (m/s²); g: local gravity (m/s²)
+// still_count: consecutive still samples so far, updated in place (keep it across calls)
+// Returns 1 once the stick has been still for ZUPT_SAMPLES samples in a row (100 ms).
+static int zupt_detect(float g_mag, float a_mag, float g, uint32_t *still_count) {
+  // Still = barely rotating AND accel reads ~1 g (gravity only, no motion)
+  if (g_mag < ZUPT_GYRO_THRESH && fabsf(a_mag - g) < ZUPT_ACCEL_THRESH) {
+    if (*still_count < ZUPT_SAMPLES) (*still_count)++;
+  } else {
+    *still_count = 0;
+  }
+  return *still_count >= ZUPT_SAMPLES;
+}
 
+// Startup calibration over G_CAL_SAMPLES samples (0.5 s at 500 Hz) while the stick
+// is still.
+#define G_CAL_SAMPLES 250
+static int calibrate_g_local(g_cal_t *c, float ax, float ay, float az,
+                             float gx, float gy, float gz,
+                             float *g_out, vec3_t *gyro_bias_out) {
+  c->sum.x += ax;
+  c->sum.y += ay;
+  c->sum.z += az;
+
+  c->gyro_sum.x += gx;
+  c->gyro_sum.y += gy;
+  c->gyro_sum.z += gz;
+
+  if (++c->count < G_CAL_SAMPLES) return 0;
+
+  // Gravity: length of the average accel vector
+  float mx = c->sum.x / c->count;
+  float my = c->sum.y / c->count;
+  float mz = c->sum.z / c->count;
+  *g_out = sqrtf(mx * mx + my * my + mz * mz);
+
+  // Gyro bias: average reading on each axis
+  gyro_bias_out->x = c->gyro_sum.x / c->count;
+  gyro_bias_out->y = c->gyro_sum.y / c->count;
+  gyro_bias_out->z = c->gyro_sum.z / c->count;
+  return 1;
+}
 
 // DMA half full, full, or idle.
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
@@ -1061,9 +1101,6 @@ void comp_trans(void *argument)
 {
   /* USER CODE BEGIN comp_trans */
   imu_msg_t msg; // filled in by osMessageQueueGet below
-
-  // Start at the identity quaternion (no rotation). Declared above the loop so
-  // the orientation carries over from one packet to the next.
   /*
   Resetting these back to zero is how calibration mode would work add a function here
   */
@@ -1078,9 +1115,6 @@ void comp_trans(void *argument)
   // Previous world-frame position (m), from the last loop iteration
   vec3_t pos = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
 
-  // Counts packets between position prints
-  uint32_t print_count = 0;
-
   // Mahony filter integral term (gyro bias estimate, rad/s)
   vec3_t mahony_e_int = {.x = 0.0f, .y = 0.0f, .z = 0.0f};
 
@@ -1088,35 +1122,21 @@ void comp_trans(void *argument)
   uint32_t still_count = 0;
 
   // Sensor corrections (fixed defaults; no calibration step)
-  vec3_t gyro_bias = {0};         // gyro reading at rest, subtracted from every sample
-  float  g_local   = 9.80665f;    // gravity magnitude as THIS sensor measures it
+  vec3_t gyro_bias = {0};         // gyro reading at rest, set by the startup calibration
 
-  // ---- One-time setup (runs once when the task starts) ----
-  // Sample pointers. Named drum_* so they don't clash with the kick/snare/...
-  // arrays declared in drum_samples.h.
-  drum_kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
-  drum_kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
-
-  drum_snare.data = (const int16_t *)snare;
-  drum_snare.len  = snare_len / 2;
-
-  drum_closed_hat.data = (const int16_t *)closed_hat;
-  drum_closed_hat.len  = closed_hat_len / 2;
-
-  drum_mid_tom.data = (const int16_t *)mid_tom;
-  drum_mid_tom.len  = mid_tom_len / 2;
-
-  drum_crash.data = (const int16_t *)crash;
-  drum_crash.len  = crash_len / 2;
+  // Gravity magnitude as THIS sensor measures it (m/s²), averaged at startup
+  float g_local = 9.80665f; 
+  g_cal_t g_cal = {0};
+  int g_ready = 0;     
+  float accel_scale = 1.0f;
 
   /* Infinite loop */
   for(;;)
   {
-    // Blocks until a packet arrives, so lower-priority ESPRead gets CPU time
+    // Consider adding a six position calibration mode.
+
     if (osMessageQueueGet(imuQueue, &msg, NULL, osWaitForever) == osOK)
     {
-      // ---- Per packet: convert this packet's raw counts ----
-      // Radians per second (±2000 dps range: 16.4 counts per deg/s, then deg -> rad)
       const float GYRO_RAD_PER_COUNT = (1.0f / 16.4f) * (3.14159265f / 180.0f);
       float gx_rad_s = msg.gx * GYRO_RAD_PER_COUNT;
       float gy_rad_s = msg.gy * GYRO_RAD_PER_COUNT;
@@ -1127,6 +1147,32 @@ void comp_trans(void *argument)
       float ay_ms2 = msg.ay / 2048.0f * 9.80665f;
       float az_ms2 = msg.az / 2048.0f * 9.80665f;
 
+      // Remvoes the g bias on start up, will later be chagne to use button
+      if (!g_ready) {
+        g_ready = calibrate_g_local(&g_cal, ax_ms2, ay_ms2, az_ms2,
+                                    gx_rad_s, gy_rad_s, gz_rad_s,
+                                    &g_local, &gyro_bias);
+        if (g_ready) {
+          float g_measured = g_local;
+          accel_scale = 9.80665f / g_measured;
+          g_local = 9.80665f;
+        }
+        continue;
+      }
+
+      // Track the gyro bias as temperature changes, only while the stick is still
+      if (still_count >= ZUPT_SAMPLES) {
+        temperature_correction(&gyro_bias, gx_rad_s, gy_rad_s, gz_rad_s);
+      }
+
+      /**********************************
+      Gyroscope and Orientation Filtering
+      ***********************************/
+      // Apply the scale correction to this sample
+      ax_ms2 *= accel_scale;
+      ay_ms2 *= accel_scale;
+      az_ms2 *= accel_scale;
+
       // Remove the gyro bias so "still" really reads ~0 rad/s
       gx_rad_s -= gyro_bias.x;
       gy_rad_s -= gyro_bias.y;
@@ -1135,24 +1181,18 @@ void comp_trans(void *argument)
       // (Mahony filter) so roll/pitch don't drift. Updates quartenion in place.
       mahony_update(&quartenion, &mahony_e_int,
                     gx_rad_s, gy_rad_s, gz_rad_s,
-                    ax_ms2, ay_ms2, az_ms2);
+                    ax_ms2, ay_ms2, az_ms2, g_local);
 
-      // Rotate this packet's acceleration into the world frame (m/s²)
+      /**********************************
+      Linear Acceleration and Normalization
+      ***********************************/
       vec3_t a_world = normalise_acceleration(&quartenion, ax_ms2, ay_ms2, az_ms2, g_local);
 
       // Reset parameters when still to prevent drift
       float g_mag = sqrtf(gx_rad_s * gx_rad_s + gy_rad_s * gy_rad_s + gz_rad_s * gz_rad_s);
       float a_mag = sqrtf(ax_ms2 * ax_ms2 + ay_ms2 * ay_ms2 + az_ms2 * az_ms2);
 
-      if (g_mag < ZUPT_GYRO_THRESH && fabsf(a_mag - g_local) < ZUPT_ACCEL_THRESH) {
-        if (still_count < ZUPT_SAMPLES) still_count++;
-      } else {
-        still_count = 0;
-      }
-
-      if (still_count >= ZUPT_SAMPLES) {
-        // Still for 100 ms: velocity is exactly zero and position stays frozen.
-        // This throws away all the drift built up since the last reset.
+      if (zupt_detect(g_mag, a_mag, g_local, &still_count)) {
         vel = (vec3_t){0};
         accel_prev = (vec3_t){0};
       } else {
@@ -1166,22 +1206,13 @@ void comp_trans(void *argument)
         accel_prev = a_world;
       }
 
-      // Print position every 50 packets (10 Hz at 500 Hz). Printing every packet
-      // would take ~4 ms per line at 115200 baud, longer than the 2 ms between
-      // packets, so the queue would overflow.
-      // Printed as integer millimetres: newlib-nano's printf has no %f by default.
-      if (++print_count >= 50) {
-        print_count = 0;
-        char line[64];
-        int len = snprintf(line, sizeof(line), "pos_mm=(%ld,%ld,%ld)\r\n",
-          (long)(pos.x * 1000.0f), (long)(pos.y * 1000.0f), (long)(pos.z * 1000.0f));
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-      }
-
-      // TODO: hit detection using a_world, then start playback, e.g.
-      // HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)drum_kick.data, drum_kick.len);
-      (void)a_world;   // silence unused-variable warning until it's used
-      __NOP(); // breakpoint spot: inspect msg and the converted values here
+      // One line per packet: world accel (should be ~0 at rest if calibration is right)
+      // and position, as integer mm/s² and mm (newlib-nano printf has no %f)
+      char line[80];
+      int len = snprintf(line, sizeof(line), "a_mm_s2=(%ld,%ld,%ld) pos_mm=(%ld,%ld,%ld)\r\n",
+        (long)(a_world.x * 1000.0f), (long)(a_world.y * 1000.0f), (long)(a_world.z * 1000.0f),
+        (long)(pos.x * 1000.0f), (long)(pos.y * 1000.0f), (long)(pos.z * 1000.0f));
+      HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
     }
   }
   /* USER CODE END comp_trans */
