@@ -35,8 +35,18 @@
 /* USER CODE BEGIN PTD */
 typedef struct { char id; int16_t ax, ay, az, gx, gy, gz; } imu_msg_t; // must match ESP sender (14 bytes)
 
-typedef struct { const int16_t *data; uint32_t len; } drum_t;
+typedef struct { const int16_t *data; uint32_t len; } drum_t; // len in samples
 drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
+
+// Drum IDs: passed to play_drum() and carried in hit_t.drum
+typedef enum {
+  DRUM_KICK = 0,
+  DRUM_SNARE,
+  DRUM_CLOSED_HAT,
+  DRUM_MID_TOM,
+  DRUM_CRASH,
+  DRUM_COUNT
+} drum_id_t;
 
 typedef struct { uint8_t drum; uint8_t velocity; char id; } hit_t;
 
@@ -95,6 +105,17 @@ static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+
+// Sound: drum ID -> sample, and the sample currently playing
+static drum_t *const drums[DRUM_COUNT] = {
+  [DRUM_KICK]       = &drum_kick,
+  [DRUM_SNARE]      = &drum_snare,
+  [DRUM_CLOSED_HAT] = &drum_closed_hat,
+  [DRUM_MID_TOM]    = &drum_mid_tom,
+  [DRUM_CRASH]      = &drum_crash,
+};
+static const int16_t *volatile play_ptr;   // next sample to send
+static volatile uint32_t play_left;        // samples still to send
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -830,6 +851,9 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* ==========================================================================
+ * UART RECEPTION: IMU frames from the ESP32 -> imuQueue
+ * ========================================================================== */
 static void parse_byte(uint8_t byte) {
   static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
   switch(state) {
@@ -850,6 +874,25 @@ static void parse_byte(uint8_t byte) {
     break;
   }
 }
+
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
+  if(huart->Instance != USART2) return;
+  while(rx_last != Size % sizeof(rx_dma)) {
+    parse_byte(rx_dma[rx_last]);
+    rx_bytes++;
+    rx_last = (rx_last + 1) % sizeof(rx_dma);
+  }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
+  if(huart->Instance != USART2) return;
+  rx_last = 0;
+  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
+}
+
+/* ==========================================================================
+ * MOTION PROCESSING: orientation, world-frame acceleration, velocity, position
+ * ========================================================================== */
 
 // Hamilton product a ⊗ b: the rotation b applied first, then a.
 static q_t hamilton_product(q_t a, q_t b) {
@@ -1047,22 +1090,11 @@ static int calibrate_g_local(g_cal_t *c, float ax, float ay, float az,
   return 1;
 }
 
-// DMA half full, full, or idle.
-void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size) {
-  if(huart->Instance != USART2) return;
-  while(rx_last != Size % sizeof(rx_dma)) {
-    parse_byte(rx_dma[rx_last]);
-    rx_bytes++;
-    rx_last = (rx_last + 1) % sizeof(rx_dma);
-  }
-}
+/* ==========================================================================
+ * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
+ * ========================================================================== */
 
-// restart reception after error
-void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
-  if(huart->Instance != USART2) return;
-  rx_last = 0;
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
-}
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_ESP_reciever */
@@ -1129,6 +1161,21 @@ void comp_trans(void *argument)
   g_cal_t g_cal = {0};
   int g_ready = 0;     
   float accel_scale = 1.0f;
+
+  drum_kick.data  = (const int16_t *)kick;
+  drum_kick.len   = kick_len / 2;           
+
+  drum_snare.data = (const int16_t *)snare;
+  drum_snare.len  = snare_len / 2;
+
+  drum_closed_hat.data = (const int16_t *)closed_hat;
+  drum_closed_hat.len  = closed_hat_len / 2;
+
+  drum_mid_tom.data = (const int16_t *)mid_tom;
+  drum_mid_tom.len  = mid_tom_len / 2;
+
+  drum_crash.data = (const int16_t *)crash;
+  drum_crash.len  = crash_len / 2;
 
   /* Infinite loop */
   for(;;)
@@ -1213,6 +1260,9 @@ void comp_trans(void *argument)
         (long)(a_world.x * 1000.0f), (long)(a_world.y * 1000.0f), (long)(a_world.z * 1000.0f),
         (long)(pos.x * 1000.0f), (long)(pos.y * 1000.0f), (long)(pos.z * 1000.0f));
       HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+
+      // TODO: hit detection using a_world / pos, then play the drum, e.g.
+      // play_drum(DRUM_KICK);
     }
   }
   /* USER CODE END comp_trans */
