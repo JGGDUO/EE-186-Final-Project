@@ -43,9 +43,26 @@ typedef struct
   float pitch, yaw, roll, g_x, g_y, g_z;
 } imu_calib;
 
+// Attitude state, adapted from the drone code. Works in raw counts and deg/s.
+typedef struct
+{
+  float roll;    // degrees, fused
+  float pitch;   // degrees, fused
+  float yaw;     // degrees, integrated yawRate (drifts, no magnetometer), reset on CAL
+  float yawRate; // deg/s, bias-corrected
+  float gyroBiasX, gyroBiasY, gyroBiasZ; // raw gyro counts, from the flat-table bias
+  float accelOffX, accelOffY, accelOffZ; // raw counts, kept at 0 (zero comes from CAL pose)
+  float restMag;                          // raw counts, |a| measured during CAL (our "1 g")
+  float roll0, pitch0;                    // zero captured at the end of CAL
+  uint32_t lastTick;                      // osKernelGetTickCount() of the last update
+  bool ready;                             // true once CAL has seeded the filter
+} attitude_t;
+
 typedef struct
 {
   imu_calib update;
+  attitude_t att;
+  uint16_t print_div;
   int32_t max_gz;
   int32_t min_gz;
   int32_t max_gx;
@@ -64,6 +81,7 @@ typedef struct
   bool bias;
   bool bias_comp;
 } stick_state;
+
 typedef struct
 {
   const int16_t *data;
@@ -82,7 +100,15 @@ typedef struct
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+// Complementary filter settings from the drone code
+#define ALPHA 0.98f        // baseline complementary filter weight (gyro trust)
+// (GRAVITY removed: the rest magnitude is measured per stick during CAL, see att.restMag)
+#define ACCEL_TRUST_K 3.0f // higher K = distrust accel faster
+#define PI_F 3.14159265f
+#define RAD2DEG (180.0f / PI_F)
+#define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
+#define PRINT_EVERY 15         // print every Nth fused sample per stick
+#define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -151,7 +177,53 @@ void comp_trans(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+// Compute roll & pitch (degrees) from the gravity vector.
+static void readAccelAngles(attitude_t *att, float ax_in, float ay_in, float az_in, float *rollAcc, float *pitchAcc)
+{
+  // apply the offset / level-trim calibration
+  float ax = ax_in - att->accelOffX;
+  float ay = ay_in - att->accelOffY;
+  float az = az_in - att->accelOffZ;
+  *rollAcc = atan2f(ay, az) * RAD2DEG;
+  *pitchAcc = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD2DEG;
+}
 
+// Integrate gyro, fuse with accel. Updates att->roll, att->pitch, att->yawRate, att->yaw.
+// Inputs are raw counts. Angles from atan2 do not care about accel units, and the
+// gyro is converted counts -> deg/s here.
+static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_in,
+                           float gx_in, float gy_in, float gz_in, float dt)
+{
+  // --- accelerometer angles (absolute reference) ---
+  float rollAcc, pitchAcc;
+  readAccelAngles(att, ax_in, ay_in, az_in, &rollAcc, &pitchAcc);
+
+  // --- gyro rates, bias-corrected, in deg/s ---
+  float rollRate = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS;
+  float pitchRate = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS;
+  att->yawRate = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS;
+
+  // --- yaw: plain integration, wrapped to +-180 ---
+  att->yaw += att->yawRate * dt;
+  if (att->yaw > 180.0f) att->yaw -= 360.0f;
+  if (att->yaw < -180.0f) att->yaw += 360.0f;
+
+  // --- dynamic accel trust ---
+  float ax = ax_in - att->accelOffX;
+  float ay = ay_in - att->accelOffY;
+  float az = az_in - att->accelOffZ;
+  float accelMag = sqrtf(ax * ax + ay * ay + az * az);
+  float magError = fabsf(accelMag - att->restMag) / att->restMag; // 0 at rest
+  float scaled = magError * ACCEL_TRUST_K;
+  if (scaled < 0.0f) scaled = 0.0f;
+  if (scaled > 1.0f) scaled = 1.0f;
+  float trust = 1.0f - scaled;
+  float effAlpha = 1.0f - (1.0f - ALPHA) * trust; // ->1.0 when distrusted
+
+  // --- complementary filter with adaptive weight ---
+  att->roll = effAlpha * (att->roll + rollRate * dt) + (1.0f - effAlpha) * rollAcc;
+  att->pitch = effAlpha * (att->pitch + pitchRate * dt) + (1.0f - effAlpha) * pitchAcc;
+}
 /* USER CODE END 0 */
 
 /**
@@ -1067,6 +1139,10 @@ void comp_trans(void *argument)
           s->update.g_x = (s->sum_gx / 100.0f);
           s->update.g_y = (s->sum_gy / 100.0f);
           s->update.g_z = (s->sum_gz / 100.0f);
+          // Same units (raw counts) as the samples fed to updateAttitude
+          s->att.gyroBiasX = s->update.g_x;
+          s->att.gyroBiasY = s->update.g_y;
+          s->att.gyroBiasZ = s->update.g_z;
           s->bias_comp = true;
           s->calib = true;
           s->bias = false;
@@ -1117,15 +1193,27 @@ void comp_trans(void *argument)
 
       if (s->calib && s->calib_counter == 0)
       {
-        // 57.2958 helps convert our value from rad to degrees
-        // Fix this line below use constant variables to make it easy
         float avg_ax = (s->sum_ax / 100.0f);
         float avg_ay = (s->sum_ay / 100.0f);
         float avg_az = (s->sum_az / 100.0f);
 
-        s->update.pitch = atan2f(-avg_ax, sqrtf(powf(avg_ay, 2.0f) + powf(avg_az, 2.0f))) * 57.2958f;
-        s->update.roll = atan2f(avg_ay, avg_az) * 57.2958;
+        s->update.pitch = atan2f(-avg_ax, sqrtf(avg_ay * avg_ay + avg_az * avg_az)) * RAD2DEG;
+        s->update.roll = atan2f(avg_ay, avg_az) * RAD2DEG;
         s->update.yaw = 0;
+
+        // Seed the filter from this batch and store it as the zero
+        s->att.accelOffX = 0.0f;
+        s->att.accelOffY = 0.0f;
+        s->att.accelOffZ = 0.0f;
+        s->att.restMag = sqrtf(avg_ax * avg_ax + avg_ay * avg_ay + avg_az * avg_az);
+        s->att.roll = s->update.roll;
+        s->att.pitch = s->update.pitch;
+        s->att.roll0 = s->update.roll;
+        s->att.pitch0 = s->update.pitch;
+        s->att.yaw = 0.0f;
+        s->att.lastTick = osKernelGetTickCount();
+        s->att.ready = (s->att.restMag > 1.0f); // guard against divide-by-zero
+        s->print_div = 0;
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         char line[129];
@@ -1134,6 +1222,29 @@ void comp_trans(void *argument)
                            (int)(s->update.pitch * 10), (int)(s->update.roll * 10), (int)(s->update.yaw * 10));
         HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
         s->calib = false;
+      }
+
+      // Fused attitude: only once this stick is calibrated and not mid re-zero
+      if (s->att.ready && !s->calib)
+      {
+        uint32_t now = osKernelGetTickCount();
+        float dt = (float)(now - s->att.lastTick) / (float)osKernelGetTickFreq();
+        s->att.lastTick = now;
+        if (dt > MAX_DT_S)
+          dt = MAX_DT_S;
+
+        updateAttitude(&s->att, msg.ax, msg.ay, msg.az, msg.gx, msg.gy, msg.gz, dt);
+
+        if (++s->print_div >= PRINT_EVERY)
+        {
+          s->print_div = 0;
+          float rel_roll = s->att.roll - s->att.roll0;
+          float rel_pitch = s->att.pitch - s->att.pitch0;
+          char line[64];
+          int len = snprintf(line, sizeof(line), "id=%d roll=%d pitch=%d yaw=%d\r\n",
+                             msg.id, (int)(rel_roll * 10), (int)(rel_pitch * 10), (int)(s->att.yaw * 10));
+          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        }
       }
     }
   }
