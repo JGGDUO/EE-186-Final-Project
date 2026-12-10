@@ -33,6 +33,7 @@
 typedef struct
 {
   char id;
+  uint8_t calib_int;
   int16_t ax, ay, az, gx, gy, gz;
 } imu_msg_t;
 // g_x, g_y, g_z are bias values that make sure to get rid of any noise from imu gyro
@@ -104,6 +105,7 @@ static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad; // debug counters
+volatile static uint8_t press_flag = 0;
 static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
@@ -831,6 +833,8 @@ static void MX_GPIO_Init(void)
 /* USER CODE BEGIN 4 */
 static void parse_byte(uint8_t byte)
 {
+  // This is to know our previous button state
+  static uint8_t prev_state = 0;
   static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
   switch (state)
   {
@@ -858,7 +862,13 @@ static void parse_byte(uint8_t byte)
     if (byte == sum)
     {
       osMessageQueuePut(imuQueue, buf, 0, 0);
+
       rx_latest = *(imu_msg_t *)buf;
+      if (prev_state == 0 && rx_latest.calib_int == 1)
+      {
+        press_flag = 1;
+      }
+      prev_state = rx_latest.calib_int;
       rx_good++;
     }
     else
@@ -970,6 +980,7 @@ void comp_trans(void *argument)
   int16_t calib_counter = 100;
   bool calib = false;
   bool bias = false;
+  bool bias_comp = false;
   /* Infinite loop */
   for (;;)
   {
@@ -1033,9 +1044,12 @@ void comp_trans(void *argument)
           updated.g_x = (sum_gx / 100.0f);
           updated.g_y = (sum_gy / 100.0f);
           updated.g_z = (sum_gz / 100.0f);
+          bias_comp = true;
           calib = true;
           bias = false;
-        } else {
+        }
+        else
+        {
           sum_gx = 0;
           sum_gy = 0;
           sum_gz = 0;
@@ -1043,7 +1057,6 @@ void comp_trans(void *argument)
           char line[129];
           int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
           HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
         }
         max_gx = -32768;
         max_gy = -32768;
@@ -1056,6 +1069,19 @@ void comp_trans(void *argument)
         sum_ay = 0;
         sum_az = 0;
         calib_counter = 100;
+      }
+
+      if (press_flag == 1)
+      {
+        if (bias_comp)
+        {
+          sum_ax = 0;
+          sum_ay = 0;
+          sum_az = 0;
+          calib_counter = 100;
+          calib = true;
+        }
+        press_flag = 0;
       }
       // Check if we haven't calibrated to begin summing
       if (calib && calib_counter > 0)

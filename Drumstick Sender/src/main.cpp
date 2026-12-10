@@ -7,18 +7,20 @@
 #include <Adafruit_MPU6050.h>
 
 // variables
-uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
+//Jimmys uart broadcast {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC}
+uint8_t BROADCAST[] = {0xB4, 0xBF, 0xE9, 0x6B, 0x15, 0x70};
 // struct __attribute__((packed)) Payload {
 //   uint8_t id;
 //   uint32_t sequence;
 
 // };
-
+const int BUTTON_PIN = 4;
 // Structure example to send data
 // Must match the receiver structure
 typedef struct struct_message
 {
   char id = 0;
+  uint8_t calib_int;
   int16_t ax, ay, az;
   int16_t gx, gy, gz;
 } struct_message;
@@ -41,6 +43,8 @@ void setup(){
   delay(2000);
 
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
+  //Button Pin is D2
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   if(!mpu.begin())
   {
@@ -92,6 +96,8 @@ void loop()
   myData.gx = lroundf(g.gyro.x * G);
   myData.gy = lroundf(g.gyro.y * G);
   myData.gz = lroundf(g.gyro.z * G);
+
+  myData.calib_int = (1 - digitalRead(BUTTON_PIN));
 
   // Send message via ESP-NOW
   esp_err_t result = esp_now_send(BROADCAST, (uint8_t *)&myData, sizeof(myData));

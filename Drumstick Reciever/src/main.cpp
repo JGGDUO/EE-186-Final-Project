@@ -8,6 +8,7 @@
 typedef struct struct_message
 {
   char id = 0;
+  uint8_t calib_int;
   int16_t ax, ay, az;
   int16_t gx, gy, gz;
 } struct_message;
