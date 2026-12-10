@@ -1092,14 +1092,7 @@ static int calibrate_g_local(g_cal_t *c, float ax, float ay, float az,
 /* ==========================================================================
  * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
  * ========================================================================== */
-#define KICK_BASE_F 77.0f
-#define MID_TOM_BASE_F 97.0f
-#define AUDIO_FS        16000.0f  
-#define KICK_BASE_F_MAX 25.8f
-#define MID_TOM_BASE_F_MAX 36.3f
-#define KICK_PITCH_TAU  0.035f    
-#define TOM_PITCH_TAU   0.060f               
-
+#define AUDIO_FS        16000.0f
 typedef struct {
   const int16_t *data;
   uint32_t len;
@@ -1112,24 +1105,19 @@ typedef struct {
 
 static volatile kt_sound_t kt_sound;
 
-/*
-Kick will always play full volume as it will come from a button on the sticks
-*/
-
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
 
   if (drum == &drum_kick) {
-    f_base = KICK_BASE_F;    df_max = KICK_BASE_F_MAX;    tau = KICK_PITCH_TAU;
+    f_base = 77.0f;
+    df_max = 25.8f;
+    tau = 0.035f;
   } else {
-    f_base = MID_TOM_BASE_F; df_max = MID_TOM_BASE_F_MAX; tau = TOM_PITCH_TAU;
+    f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
   }
-  // Pitch Depth
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
-  // Exponential Decay per sample
-  float e_decay = expf(-1.0f / (tau * AUDIO_FS));   // once per hit, not per sample
+  float e_decay = expf(-1.0f / (tau * AUDIO_FS));
 
-  // The audio DMA callback reads this voice, so update it atomically.
   __disable_irq();
   kt_sound.data = drum->data;
   kt_sound.len = drum->len;
@@ -1146,8 +1134,7 @@ static void KICK_AND_TOMS_fill(int16_t *audio_buf, uint32_t n) {
   volatile kt_sound_t *vc = &kt_sound;
 
   for (uint32_t i = 0; i < n; i++) {
-    uint32_t position = (uint32_t)vc->pos;   // whole sample index
-    // Checks if there is sounds left to play
+    uint32_t position = (uint32_t)vc->pos;
     if (!vc->active || position + 1 >= vc->len) {
       vc->active = 0;
       audio_buf[i] = 0;
@@ -1161,27 +1148,19 @@ static void KICK_AND_TOMS_fill(int16_t *audio_buf, uint32_t n) {
 
     float rate = 1.0f + vc->depth * vc->Ep;
     vc->pos += rate;
-    // Keeps track of the exponential decay
     vc->Ep *= vc->decay;
   }
 }
 
 
-#define SNARE_PITCH_TAU   0.030f  
-#define SNARE_WIRE_TAU    0.120f 
-#define SNARE_BASE_F 192.0f
-#define SNARE_BASE_F_MAX 25.2f
-#define SNARE_WIRE_LEVEL  12000.0f   // wire noise level at full speed and full jerk
-
 typedef struct {
   const int16_t *data;
   uint32_t len;
   float pos;
-  float depth;       
-  float Ep, decay;            
-  float Ep_wire, wire_decay;   
-  float wire_gain;             
-  float gain;       
+  float depth;
+  float Ep, decay;
+  float Ep_wire, wire_decay;
+  float wire_gain;
   uint8_t active;
 } s_sound_t;
 
@@ -1189,15 +1168,11 @@ static volatile s_sound_t s_sound;
 
 static void SNARE(const drum_t *drum, float impact_speed, float strike_angle, float jerk) {
 
-  // Pitch Depth
-  float depth   = (SNARE_BASE_F_MAX / SNARE_BASE_F) * impact_speed * impact_speed * strike_angle;
-  // Exponential Decay per sample
-  float decay = expf(-1.0f / (SNARE_PITCH_TAU * AUDIO_FS));   // once per hit, not per sample
-  float wire_decay = expf(-1.0f / (SNARE_WIRE_TAU * AUDIO_FS));
-  // Sharper hits (high jerk) rattle the wires more: 40% at jerk = 0, 100% at jerk = 1
-  float wire_gain = SNARE_WIRE_LEVEL * impact_speed * (0.4f + 0.6f * jerk);
+  float depth   = (25.2f / 192.0f) * impact_speed * impact_speed * strike_angle;
+  float decay = expf(-1.0f / (0.030f * AUDIO_FS));
+  float wire_decay = expf(-1.0f / (0.120f * AUDIO_FS));
+  float wire_gain = 12000.0f * impact_speed * (0.4f + 0.6f * jerk);
 
-  // The audio DMA callback reads this voice, so update it atomically.
   __disable_irq();
   s_sound.data = drum->data;
   s_sound.len = drum->len;
@@ -1217,25 +1192,21 @@ static void SNARE_fill(int16_t *audio_buf, uint32_t n) {
   volatile s_sound_t *vc = &s_sound;
 
   for (uint32_t i = 0; i < n; i++) {
-    uint32_t position = (uint32_t)vc->pos;   // whole sample index
-    // Checks if there is sounds left to play
+    uint32_t position = (uint32_t)vc->pos;
     if (!vc->active || position + 1 >= vc->len) {
       vc->active = 0;
       audio_buf[i] = 0;
       continue;
     }
 
-    // Linear interpolation between neighbouring samples
     float frac = vc->pos - (float)position;
     float s0 = (float)vc->data[position];
     float s1 = (float)vc->data[position + 1];
     float shell = vc->gain * (s0 + frac * (s1 - s0));
 
-    // Wires: a new random value every sample, faded by the wire envelope
-    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;   // random value in [-1, 1]
+    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;
     float wires = vc->wire_gain * vc->Ep_wire * noise;
 
-    // Mix and clip to the int16 range so loud hits don't wrap around
     float y = shell + wires;
     if (y >  32767.0f) y =  32767.0f;
     if (y < -32768.0f) y = -32768.0f;
@@ -1243,34 +1214,19 @@ static void SNARE_fill(int16_t *audio_buf, uint32_t n) {
 
     float rate = 1.0f + vc->depth * vc->Ep;
     vc->pos += rate;
-    // Keeps track of the exponential decay
     vc->Ep *= vc->decay;
     vc->Ep_wire *= vc->wire_decay;
   }
 }
 
-
-#define HAT_HIGH_TAU       0.008f  
-#define HAT_LOW_TAU        0.045f    
-#define HAT_HIGH_LEVEL     8000.0f
-#define HAT_LOW_LEVEL      6000.0f
-
-#define CRASH_HIGH_TAU     0.020f   
-#define CRASH_LOW_TAU_LO   0.8f     
-#define CRASH_LOW_TAU_HI   1.6f   
-#define CRASH_HIGH_LEVEL   8000.0f
-#define CRASH_LOW_LEVEL    6000.0f
-
-#define CYM_OFF_LEVEL      1e-4f    
-
 typedef struct {
   const int16_t *data;
   uint32_t len;
-  uint32_t pos;                 
-  float gain;                  
+  uint32_t pos;
+  float gain;
   float Ep_high, high_decay;
-  float Ep_low, low_decay;      
-  float high_gain;            
+  float Ep_low, low_decay;
+  float high_gain;
   float low_gain;
   uint8_t active;
 } c_sound_t;
@@ -1281,27 +1237,25 @@ static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, f
   float high_tau, low_tau, high_level, low_level;
 
   if (drum == &drum_crash) {
-    high_tau = CRASH_HIGH_TAU;
-    low_tau  = CRASH_LOW_TAU_LO + (CRASH_LOW_TAU_HI - CRASH_LOW_TAU_LO) * impact_speed;
-    high_level = CRASH_HIGH_LEVEL;  low_level = CRASH_LOW_LEVEL;
+    high_tau = 0.020f;
+    low_tau  = 0.8f + (1.6f - 0.8f) * impact_speed;
+    high_level = 8000.0f;
+    low_level = 6000.0f;
   } else {
-    high_tau = HAT_HIGH_TAU;
-    low_tau  = HAT_LOW_TAU;
-    high_level = HAT_HIGH_LEVEL;    low_level = HAT_LOW_LEVEL;
+    high_tau = 0.008f;
+    low_tau  = 0.045f;
+    high_level = 8000.0f;
+    low_level = 6000.0f;
   }
 
-  // Glancing hits (low strike_angle) ring up to 1.5x longer than straight-down hits
   low_tau *= (1.5f - 0.5f * strike_angle);
 
-  // Exponential Decay per sample
-  float high_decay = expf(-1.0f / (high_tau * AUDIO_FS));   // once per hit, not per sample
+  float high_decay = expf(-1.0f / (high_tau * AUDIO_FS));
   float low_decay  = expf(-1.0f / (low_tau  * AUDIO_FS));
 
-  // Sharper hits (high jerk) give a stronger attack: 30% at jerk = 0, 100% at jerk = 1
   float high_gain = high_level * impact_speed * (0.3f + 0.7f * jerk);
   float low_gain  = low_level  * impact_speed;
 
-  // The audio DMA callback reads this voice, so update it atomically.
   __disable_irq();
   c_sound.data = drum->data;
   c_sound.len = drum->len;
@@ -1321,46 +1275,40 @@ static void CYMBAL_fill(int16_t *audio_buf, uint32_t n) {
   volatile c_sound_t *vc = &c_sound;
 
   for (uint32_t i = 0; i < n; i++) {
-    // Checks if there is sound left to play
     if (!vc->active) {
       audio_buf[i] = 0;
       continue;
     }
 
-    // Recorded sample, until it runs out
     float y = 0.0f;
     if (vc->pos < vc->len) {
       y += vc->gain * (float)vc->data[vc->pos];
       vc->pos++;
     }
 
-    // Two noise layers: a new random value every sample, each faded by its own envelope
-    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;   // random value in [-1, 1]
+    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;
     y += (vc->high_gain * vc->Ep_high + vc->low_gain * vc->Ep_low) * noise;
 
-    // Keeps track of the exponential decays
     vc->Ep_high *= vc->high_decay;
     vc->Ep_low  *= vc->low_decay;
 
-    // Done once the sample has ended and both noise layers have faded out
-    if (vc->pos >= vc->len && vc->Ep_high < CYM_OFF_LEVEL && vc->Ep_low < CYM_OFF_LEVEL) {
+    if (vc->pos >= vc->len && vc->Ep_high < 1e-4f && vc->Ep_low < 1e-4f) {
       vc->active = 0;
     }
 
-    // Mix and clip to the int16 range so loud hits don't wrap around
     if (y >  32767.0f) y =  32767.0f;
     if (y < -32768.0f) y = -32768.0f;
     audio_buf[i] = (int16_t)y;
   }
 }
 
-#define AUDIO_HALF 128  
+#define AUDIO_HALF 128
 static int16_t audio_buf[2 * AUDIO_HALF];
 static const drum_t *volatile active_drum = NULL;
 
 static volatile HAL_StatusTypeDef sai_dma_status = HAL_ERROR;
-static volatile uint32_t sai_half_cb = 0, sai_full_cb = 0;     
-static volatile int16_t  audio_peak  = 0;                   
+static volatile uint32_t sai_half_cb = 0, sai_full_cb = 0;
+static volatile int16_t  audio_peak  = 0;
 
 static void play(const drum_t *drum, float jerk, float strike_a, float impact_v ) {
   static uint8_t audio_started = 0;
@@ -1369,12 +1317,11 @@ static void play(const drum_t *drum, float jerk, float strike_a, float impact_v 
     memset(audio_buf, 0, sizeof(audio_buf));
     sai_dma_status = HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)audio_buf, 2 * AUDIO_HALF);
     if (sai_dma_status != HAL_OK) {
-      return;   // reported by the AUDIO_TEST print; retried on the next play()
+      return;
     }
     audio_started = 1;
   }
 
-  // Set up the voice for this drum's synthesis type
   if (drum == &drum_kick || drum == &drum_mid_tom) {
     KICK_AND_TOMS(drum, impact_v, strike_a);
   } else if (drum == &drum_snare) {
@@ -1382,13 +1329,12 @@ static void play(const drum_t *drum, float jerk, float strike_a, float impact_v 
   } else if (drum == &drum_closed_hat || drum == &drum_crash) {
     CYMBAL(drum, impact_v, strike_a, jerk);
   } else {
-    return;   // unknown drum: keep playing whatever was active
+    return;
   }
 
-  active_drum = drum;   // tell the DMA callbacks which renderer to use
+  active_drum = drum;
 }
 
-// Render one half-buffer with the renderer that matches the last hit.
 static void audio_fill(int16_t *out, uint32_t n) {
   const drum_t *drum = active_drum;
 
@@ -1402,7 +1348,6 @@ static void audio_fill(int16_t *out, uint32_t n) {
     memset(out, 0, n * sizeof(int16_t));
   }
 
-  // Debug: track the loudest sample, to tell "renders silence" from "never runs"
   for (uint32_t i = 0; i < n; i++) {
     int16_t a = (out[i] < 0) ? (int16_t)-out[i] : out[i];
     if (a > audio_peak) audio_peak = a;
@@ -1412,13 +1357,13 @@ static void audio_fill(int16_t *out, uint32_t n) {
 void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai->Instance != SAI1_Block_A) return;
   sai_half_cb++;
-  audio_fill(&audio_buf[0], AUDIO_HALF);            // first half just finished playing
+  audio_fill(&audio_buf[0], AUDIO_HALF);
 }
 
 void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
   if (hsai->Instance != SAI1_Block_A) return;
   sai_full_cb++;
-  audio_fill(&audio_buf[AUDIO_HALF], AUDIO_HALF);   // second half just finished playing
+  audio_fill(&audio_buf[AUDIO_HALF], AUDIO_HALF);
 }
 
 // These are arbitrary constants
