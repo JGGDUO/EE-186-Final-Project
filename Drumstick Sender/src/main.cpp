@@ -9,6 +9,8 @@
 // variables
 //Jimmys uart broadcast {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC}
 uint8_t BROADCAST[] = {0xB4, 0xBF, 0xE9, 0x6B, 0x15, 0x70};
+//left is 0
+const int STICK_ID = 0;
 // struct __attribute__((packed)) Payload {
 //   uint8_t id;
 //   uint32_t sequence;
@@ -19,7 +21,7 @@ const int BUTTON_PIN = 4;
 // Must match the receiver structure
 typedef struct struct_message
 {
-  char id = 0;
+  char id;
   uint8_t calib_int;
   int16_t ax, ay, az;
   int16_t gx, gy, gz;
@@ -45,7 +47,7 @@ void setup(){
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
   //Button Pin is D2
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-
+  myData.id = STICK_ID;
   if(!mpu.begin())
   {
     while(true){

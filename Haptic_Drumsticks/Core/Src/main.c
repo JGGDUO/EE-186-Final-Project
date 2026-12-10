@@ -45,6 +45,27 @@ typedef struct
 
 typedef struct
 {
+  imu_calib update;
+  int32_t max_gz;
+  int32_t min_gz;
+  int32_t max_gx;
+  int32_t min_gx;
+  int32_t max_gy;
+  int32_t min_gy;
+  int32_t sum_ax;
+  int32_t sum_ay;
+  int32_t sum_az;
+  int32_t sum_gx;
+  int32_t sum_gy;
+  int32_t sum_gz;
+  int16_t bias_times;
+  int16_t calib_counter;
+  bool calib;
+  bool bias;
+  bool bias_comp;
+} stick_state;
+typedef struct
+{
   const int16_t *data;
   uint32_t len;
 } drum_t;
@@ -105,7 +126,7 @@ static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad; // debug counters
-volatile static uint8_t press_flag = 0;
+volatile static uint8_t press_flag[2] = {0, 0};
 static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
@@ -834,7 +855,7 @@ static void MX_GPIO_Init(void)
 static void parse_byte(uint8_t byte)
 {
   // This is to know our previous button state
-  static uint8_t prev_state = 0;
+  static uint8_t prev_state[2] = {0, 0};
   static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
   switch (state)
   {
@@ -861,15 +882,22 @@ static void parse_byte(uint8_t byte)
   case 3:
     if (byte == sum)
     {
-      osMessageQueuePut(imuQueue, buf, 0, 0);
-
-      rx_latest = *(imu_msg_t *)buf;
-      if (prev_state == 0 && rx_latest.calib_int == 1)
+      if (buf[0] == 1 || buf[0] == 0)
       {
-        press_flag = 1;
+        osMessageQueuePut(imuQueue, buf, 0, 0);
+        rx_latest = *(imu_msg_t *)buf;
+        if (prev_state[rx_latest.id] == 0 && rx_latest.calib_int == 1)
+        {
+          press_flag[rx_latest.id] = 1;
+        }
+        prev_state[rx_latest.id] = rx_latest.calib_int;
+        rx_good++;
       }
-      prev_state = rx_latest.calib_int;
-      rx_good++;
+      else
+      {
+        // adds packets w/ bad id to counter
+        rx_bad++;
+      }
     }
     else
     {
@@ -942,7 +970,6 @@ void comp_trans(void *argument)
 {
   /* USER CODE BEGIN comp_trans */
   imu_msg_t msg;
-  imu_calib updated;
 
   // kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
   // kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
@@ -961,26 +988,21 @@ void comp_trans(void *argument)
 
   // We have to caluclate the difference between min and max of our bias
   // By checking it we avoid having a huge drift which can impact which zones we are hitting
-  int32_t max_gz = -32768;
-  int32_t min_gz = 32768;
-  int32_t max_gx = -32768;
-  int32_t min_gx = 32768;
-  int32_t max_gy = -32768;
-  int32_t min_gy = 32768;
 
   // Calculating sum in order to find average of our values
   int32_t ouput_counter = 0;
-  int32_t sum_ax = 0;
-  int32_t sum_ay = 0;
-  int32_t sum_az = 0;
-  int32_t sum_gx = 0;
-  int32_t sum_gy = 0;
-  int32_t sum_gz = 0;
-  int16_t bias_times = 100;
-  int16_t calib_counter = 100;
-  bool calib = false;
-  bool bias = false;
-  bool bias_comp = false;
+  static stick_state sticks[2];
+  for (int i = 0; i < 2; i++){
+    sticks[i].update.id = i;
+    sticks[i].bias_times = 100;
+    sticks[i].calib_counter = 100;
+    sticks[i].max_gx = -32768;
+    sticks[i].max_gy = -32768;
+    sticks[i].max_gz = -32768;
+    sticks[i].min_gx = 32768;
+    sticks[i].min_gy = 32768;
+    sticks[i].min_gz = 32768;
+  }
   /* Infinite loop */
   for (;;)
   {
@@ -997,121 +1019,121 @@ void comp_trans(void *argument)
       }
       ouput_counter ++;*/
       // Gyro Biasing (Flat on Table)
-      if (bias_times > 0)
+      stick_state *s = &sticks[msg.id];
+      if (s->bias_times > 0)
       {
-        sum_gx += msg.gx;
-        sum_gy += msg.gy;
-        sum_gz += msg.gz;
-        if (msg.gx < min_gx)
+        s->sum_gx += msg.gx;
+        s->sum_gy += msg.gy;
+        s->sum_gz += msg.gz;
+        if (msg.gx < s->min_gx)
         {
-          min_gx = msg.gx;
+          s->min_gx = msg.gx;
         }
-        if (msg.gx > max_gx)
+        if (msg.gx > s->max_gx)
         {
-          max_gx = msg.gx;
+          s->max_gx = msg.gx;
         }
-        if (msg.gy < min_gy)
+        if (msg.gy < s->min_gy)
         {
-          min_gy = msg.gy;
+          s->min_gy = msg.gy;
         }
-        if (msg.gy > max_gy)
+        if (msg.gy > s->max_gy)
         {
-          max_gy = msg.gy;
+          s->max_gy = msg.gy;
         }
-        if (msg.gz < min_gz)
+        if (msg.gz < s->min_gz)
         {
-          min_gz = msg.gz;
+          s->min_gz = msg.gz;
         }
-        if (msg.gz > max_gz)
+        if (msg.gz > s->max_gz)
         {
-          max_gz = msg.gz;
+          s->max_gz = msg.gz;
         }
 
-        bias_times--;
-        bias = true;
+        s->bias_times--;
+        s->bias = true;
       }
 
       // Gyro Bias and Calibration will be split in two parts, since our hand
       // has slight movements that will mess up our gyro bias over time
       // Gyro Bias sticks resting on flat surface
-      if (bias && bias_times == 0)
+      if (s->bias && s->bias_times == 0)
       {
-        int32_t diff_gy = max_gy - min_gy;
-        int32_t diff_gx = max_gx - min_gx;
-        int32_t diff_gz = max_gz - min_gz;
+        int32_t diff_gy = s->max_gy - s->min_gy;
+        int32_t diff_gx = s->max_gx - s->min_gx;
+        int32_t diff_gz = s->max_gz - s->min_gz;
         if ((diff_gx <= 50 && diff_gy <= 50 && diff_gz <= 50))
         {
-          updated.g_x = (sum_gx / 100.0f);
-          updated.g_y = (sum_gy / 100.0f);
-          updated.g_z = (sum_gz / 100.0f);
-          bias_comp = true;
-          calib = true;
-          bias = false;
+          s->update.g_x = (s->sum_gx / 100.0f);
+          s->update.g_y = (s->sum_gy / 100.0f);
+          s->update.g_z = (s->sum_gz / 100.0f);
+          s->bias_comp = true;
+          s->calib = true;
+          s->bias = false;
         }
         else
         {
-          sum_gx = 0;
-          sum_gy = 0;
-          sum_gz = 0;
-          bias_times = 100;
+          s->sum_gx = 0;
+          s->sum_gy = 0;
+          s->sum_gz = 0;
+          s->bias_times = 100;
           char line[129];
           int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
           HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
         }
-        max_gx = -32768;
-        max_gy = -32768;
-        max_gz = -32768;
-        min_gx = 32768;
-        min_gy = 32768;
-        min_gz = 32768;
+        s->max_gx = -32768;
+        s->max_gy = -32768;
+        s->max_gz = -32768;
+        s->min_gx = 32768;
+        s->min_gy = 32768;
+        s->min_gz = 32768;
 
-        sum_ax = 0;
-        sum_ay = 0;
-        sum_az = 0;
-        calib_counter = 100;
+        s->sum_ax = 0;
+        s->sum_ay = 0;
+        s->sum_az = 0;
+        s->calib_counter = 100;
       }
 
-      if (press_flag == 1)
+      if (press_flag[msg.id] == 1)
       {
-        if (bias_comp)
+        if (s->bias_comp)
         {
-          sum_ax = 0;
-          sum_ay = 0;
-          sum_az = 0;
-          calib_counter = 100;
-          calib = true;
+          s->sum_ax = 0;
+          s->sum_ay = 0;
+          s->sum_az = 0;
+          s->calib_counter = 100;
+          s->calib = true;
         }
-        press_flag = 0;
+        press_flag[msg.id] = 0;
       }
       // Check if we haven't calibrated to begin summing
-      if (calib && calib_counter > 0)
+      if (s->calib && s->calib_counter > 0)
       {
-        sum_ax += msg.ax;
-        sum_ay += msg.ay;
-        sum_az += msg.az;
-        calib_counter--;
+        s->sum_ax += msg.ax;
+        s->sum_ay += msg.ay;
+        s->sum_az += msg.az;
+        s->calib_counter--;
       }
 
-      if (calib && calib_counter == 0)
+      if (s->calib && s->calib_counter == 0)
       {
         // 57.2958 helps convert our value from rad to degrees
         // Fix this line below use constant variables to make it easy
-        float avg_ax = (sum_ax / 100.0f);
-        float avg_ay = (sum_ay / 100.0f);
-        float avg_az = (sum_az / 100.0f);
+        float avg_ax = (s->sum_ax / 100.0f);
+        float avg_ay = (s->sum_ay / 100.0f);
+        float avg_az = (s->sum_az / 100.0f);
 
-        updated.pitch = atan2f(-avg_ax, sqrtf(powf(avg_ay, 2.0f) + powf(avg_az, 2.0f))) * 57.2958f;
-        updated.roll = atan2f(avg_ay, avg_az) * 57.2958;
-        updated.yaw = 0;
+        s->update.pitch = atan2f(-avg_ax, sqrtf(powf(avg_ay, 2.0f) + powf(avg_az, 2.0f))) * 57.2958f;
+        s->update.roll = atan2f(avg_ay, avg_az) * 57.2958;
+        s->update.yaw = 0;
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
-        updated.id = msg.id;
         char line[129];
         int len = snprintf(line, sizeof(line), "id=%d bias=(%d,%d,%d) pitch = %d roll = %d yaw = %d)\r\n",
-                           updated.id, (int)(updated.g_x * 10), (int)(updated.g_y * 10), (int)(updated.g_z * 10),
-                           (int)(updated.pitch * 10), (int)(updated.roll * 10), (int)(updated.yaw * 10));
+                           s->update.id, (int)(s->update.g_x * 10), (int)(s->update.g_y * 10), (int)(s->update.g_z * 10),
+                           (int)(s->update.pitch * 10), (int)(s->update.roll * 10), (int)(s->update.yaw * 10));
         HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-        calib = false;
+        s->calib = false;
       }
     }
   }
