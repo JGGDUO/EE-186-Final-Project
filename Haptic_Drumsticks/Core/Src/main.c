@@ -60,6 +60,8 @@ typedef struct { vec3_t sum; vec3_t gyro_sum; uint32_t count; } g_cal_t;
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ADC_CONVERSIONS 1   // must match hadc1.Init.NbrOfConversion (checked at startup)
+#define ADC_FULL_SCALE  4095.0f
 
 /* USER CODE END PD */
 
@@ -115,6 +117,10 @@ static drum_t *const drums[DRUM_COUNT] = {
 };
 static const int16_t *volatile play_ptr;   // next sample to send
 static volatile uint32_t play_left;        // samples still to send
+
+// ADC: DMA writes the latest conversion(s) here continuously
+static volatile uint16_t ADC_buf[ADC_CONVERSIONS];
+static float volume = 1.0f;                // 0.0 - 1.0, scales audio output
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -182,7 +188,18 @@ int main(void)
   MX_LPUART1_UART_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  if (hadc1.Init.NbrOfConversion != ADC_CONVERSIONS)
+  {
+    Error_Handler();   // CubeMX conversion count changed: update ADC_CONVERSIONS to match
+  }
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t*)ADC_buf, ADC_CONVERSIONS) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -344,7 +361,7 @@ static void MX_ADC1_Init(void)
   hadc1.Init.DiscontinuousConvMode = DISABLE;
   hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
   hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
   hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
   hadc1.Init.OversamplingMode = DISABLE;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
@@ -1130,21 +1147,21 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   __enable_irq();
 }
 
-static void KICK_AND_TOMS_fill(int16_t *audio_buf, uint32_t n) {
+static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
   volatile kt_sound_t *vc = &kt_sound;
+  if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
     uint32_t position = (uint32_t)vc->pos;
-    if (!vc->active || position + 1 >= vc->len) {
+    if (position + 1 >= vc->len) {
       vc->active = 0;
-      audio_buf[i] = 0;
-      continue;
+      return;
     }
 
     float frac = vc->pos - (float)position;
     float s0 = (float)vc->data[position];
     float s1 = (float)vc->data[position + 1];
-    audio_buf[i] = (int16_t)(vc->gain * (s0 + frac * (s1 - s0)));
+    mix[i] += vc->gain * (s0 + frac * (s1 - s0));
 
     float rate = 1.0f + vc->depth * vc->Ep;
     vc->pos += rate;
@@ -1161,6 +1178,7 @@ typedef struct {
   float Ep, decay;
   float Ep_wire, wire_decay;
   float wire_gain;
+  float gain;
   uint8_t active;
 } s_sound_t;
 
@@ -1188,15 +1206,15 @@ static void SNARE(const drum_t *drum, float impact_speed, float strike_angle, fl
   __enable_irq();
 }
 
-static void SNARE_fill(int16_t *audio_buf, uint32_t n) {
+static void SNARE_fill(float *mix, uint32_t n) {
   volatile s_sound_t *vc = &s_sound;
+  if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
     uint32_t position = (uint32_t)vc->pos;
-    if (!vc->active || position + 1 >= vc->len) {
+    if (position + 1 >= vc->len) {
       vc->active = 0;
-      audio_buf[i] = 0;
-      continue;
+      return;
     }
 
     float frac = vc->pos - (float)position;
@@ -1207,10 +1225,7 @@ static void SNARE_fill(int16_t *audio_buf, uint32_t n) {
     float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;
     float wires = vc->wire_gain * vc->Ep_wire * noise;
 
-    float y = shell + wires;
-    if (y >  32767.0f) y =  32767.0f;
-    if (y < -32768.0f) y = -32768.0f;
-    audio_buf[i] = (int16_t)y;
+    mix[i] += shell + wires;
 
     float rate = 1.0f + vc->depth * vc->Ep;
     vc->pos += rate;
@@ -1271,15 +1286,11 @@ static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, f
   __enable_irq();
 }
 
-static void CYMBAL_fill(int16_t *audio_buf, uint32_t n) {
+static void CYMBAL_fill(float *mix, uint32_t n) {
   volatile c_sound_t *vc = &c_sound;
+  if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
-    if (!vc->active) {
-      audio_buf[i] = 0;
-      continue;
-    }
-
     float y = 0.0f;
     if (vc->pos < vc->len) {
       y += vc->gain * (float)vc->data[vc->pos];
@@ -1292,21 +1303,19 @@ static void CYMBAL_fill(int16_t *audio_buf, uint32_t n) {
     vc->Ep_high *= vc->high_decay;
     vc->Ep_low  *= vc->low_decay;
 
+    mix[i] += y;
+
     if (vc->pos >= vc->len && vc->Ep_high < 1e-4f && vc->Ep_low < 1e-4f) {
       vc->active = 0;
+      return;
     }
-
-    if (y >  32767.0f) y =  32767.0f;
-    if (y < -32768.0f) y = -32768.0f;
-    audio_buf[i] = (int16_t)y;
   }
 }
 
 #define AUDIO_HALF 128
 static int16_t audio_buf[2 * AUDIO_HALF];
-static const drum_t *volatile active_drum = NULL;
 
-static volatile HAL_StatusTypeDef sai_dma_status = HAL_ERROR;
+static HAL_StatusTypeDef sai_dma_status = HAL_ERROR;
 static volatile uint32_t sai_half_cb = 0, sai_full_cb = 0;
 static volatile int16_t  audio_peak  = 0;
 
@@ -1328,27 +1337,25 @@ static void play(const drum_t *drum, float jerk, float strike_a, float impact_v 
     SNARE(drum, impact_v, strike_a, jerk);
   } else if (drum == &drum_closed_hat || drum == &drum_crash) {
     CYMBAL(drum, impact_v, strike_a, jerk);
-  } else {
-    return;
   }
-
-  active_drum = drum;
 }
 
 static void audio_fill(int16_t *out, uint32_t n) {
-  const drum_t *drum = active_drum;
+  float mix[AUDIO_HALF] = {0};
 
-  if (drum == &drum_kick || drum == &drum_mid_tom) {
-    KICK_AND_TOMS_fill(out, n);
-  } else if (drum == &drum_snare) {
-    SNARE_fill(out, n);
-  } else if (drum == &drum_closed_hat || drum == &drum_crash) {
-    CYMBAL_fill(out, n);
-  } else {
-    memset(out, 0, n * sizeof(int16_t));
-  }
+  // Latest ADC reading -> volume (0.0 - 1.0), refreshed once per half-buffer
+  volume = (float)ADC_buf[0] / ADC_FULL_SCALE;
+
+  KICK_AND_TOMS_fill(mix, n);
+  SNARE_fill(mix, n);
+  CYMBAL_fill(mix, n);
 
   for (uint32_t i = 0; i < n; i++) {
+    float y = volume * mix[i];
+    if (y >  32767.0f) y =  32767.0f;
+    if (y < -32768.0f) y = -32768.0f;
+    out[i] = (int16_t)y;
+
     int16_t a = (out[i] < 0) ? (int16_t)-out[i] : out[i];
     if (a > audio_peak) audio_peak = a;
   }
