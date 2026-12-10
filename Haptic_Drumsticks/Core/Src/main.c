@@ -25,7 +25,13 @@
 #include <stdio.h>
 #include <math.h>
 #include <stdbool.h>
+#include "cmsis_os2.h"
 #include "drum_samples.h"
+#include "stm32l4r5xx.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -82,12 +88,6 @@ typedef struct
   bool bias_comp;
 } stick_state;
 
-typedef struct
-{
-  const int16_t *data;
-  uint32_t len;
-} drum_t;
-// drum_t kick, snare, closed_hat, mid_tom, crash;
 
 typedef struct
 {
@@ -96,10 +96,26 @@ typedef struct
   char id;
 } hit_t;
 
+typedef struct { 
+  const int16_t *data; 
+  uint32_t len; 
+  char* drum_id;
+} drum_t; // len in samples
+
+drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
+
+// Generic Struct to keep track of 3 dimensions
+typedef struct { 
+  float x;
+  float y;
+  float z;
+} vec3_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ADC_CONVERSIONS 1   // must match hadc1.Init.NbrOfConversion (checked at startup)
+#define ADC_FULL_SCALE  4095.0f
 // Complementary filter settings from the drone code
 #define ALPHA 0.98f        // baseline complementary filter weight (gyro trust)
 // (GRAVITY removed: the rest magnitude is measured per stick during CAL, see att.restMag)
@@ -136,21 +152,29 @@ TIM_HandleTypeDef htim6;
 /* Definitions for ESPRead */
 osThreadId_t ESPReadHandle;
 const osThreadAttr_t ESPRead_attributes = {
-    .name = "ESPRead",
-    .stack_size = 512 * 4,
-    .priority = (osPriority_t)osPriorityNormal,
+  .name = "ESPRead",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for compute_trans */
 osThreadId_t compute_transHandle;
 const osThreadAttr_t compute_trans_attributes = {
-    .name = "compute_trans",
-    .stack_size = 512 * 4,
-    .priority = (osPriority_t)osPriorityAboveNormal,
+  .name = "compute_trans",
+  .stack_size = 512 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
 };
 /* USER CODE BEGIN PV */
 static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
+static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+
+static const int16_t *volatile play_ptr;   // next sample to send
+static volatile uint32_t play_left;        // samples still to send
+
+// ADC: DMA writes the latest conversion(s) here continuously
+static volatile uint16_t ADC_buf[ADC_CONVERSIONS];
+static float volume = 1.0f;                // 0.0 - 1.0, scales audio output
 static volatile uint32_t rx_bytes, rx_good, rx_bad; // debug counters
 volatile static uint8_t press_flag[2] = {0, 0};
 static imu_msg_t rx_latest;
@@ -227,9 +251,9 @@ static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_i
 /* USER CODE END 0 */
 
 /**
- * @brief  The application entry point.
- * @retval int
- */
+  * @brief  The application entry point.
+  * @retval int
+  */
 int main(void)
 {
 
@@ -267,7 +291,18 @@ int main(void)
   MX_LPUART1_UART_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  if (hadc1.Init.NbrOfConversion != ADC_CONVERSIONS)
+  {
+    Error_Handler();   // CubeMX conversion count changed: update ADC_CONVERSIONS to match
+  }
+  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t*)ADC_buf, ADC_CONVERSIONS) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -322,24 +357,24 @@ int main(void)
 }
 
 /**
- * @brief System Clock Configuration
- * @retval None
- */
+  * @brief System Clock Configuration
+  * @retval None
+  */
 void SystemClock_Config(void)
 {
   RCC_OscInitTypeDef RCC_OscInitStruct = {0};
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
   /** Configure the main internal regulator output voltage
-   */
+  */
   if (HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1_BOOST) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Initializes the RCC Oscillators according to the specified parameters
-   * in the RCC_OscInitTypeDef structure.
-   */
+  * in the RCC_OscInitTypeDef structure.
+  */
   RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_MSI;
   RCC_OscInitStruct.MSIState = RCC_MSI_ON;
   RCC_OscInitStruct.MSICalibrationValue = 0;
@@ -357,8 +392,9 @@ void SystemClock_Config(void)
   }
 
   /** Initializes the CPU, AHB and APB buses clocks
-   */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
@@ -371,16 +407,16 @@ void SystemClock_Config(void)
 }
 
 /**
- * @brief Peripherals Common Clock Configuration
- * @retval None
- */
+  * @brief Peripherals Common Clock Configuration
+  * @retval None
+  */
 void PeriphCommonClock_Config(void)
 {
   RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
   /** Initializes the peripherals clock
-   */
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_SAI1 | RCC_PERIPHCLK_ADC;
+  */
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_SAI1|RCC_PERIPHCLK_ADC;
   PeriphClkInit.Sai1ClockSelection = RCC_SAI1CLKSOURCE_PLLSAI1;
   PeriphClkInit.AdcClockSelection = RCC_ADCCLKSOURCE_PLLSAI1;
   PeriphClkInit.PLLSAI1.PLLSAI1Source = RCC_PLLSOURCE_MSI;
@@ -389,7 +425,7 @@ void PeriphCommonClock_Config(void)
   PeriphClkInit.PLLSAI1.PLLSAI1P = RCC_PLLP_DIV4;
   PeriphClkInit.PLLSAI1.PLLSAI1Q = RCC_PLLQ_DIV2;
   PeriphClkInit.PLLSAI1.PLLSAI1R = RCC_PLLR_DIV8;
-  PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_SAI1CLK | RCC_PLLSAI1_ADC1CLK;
+  PeriphClkInit.PLLSAI1.PLLSAI1ClockOut = RCC_PLLSAI1_SAI1CLK|RCC_PLLSAI1_ADC1CLK;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
@@ -397,10 +433,10 @@ void PeriphCommonClock_Config(void)
 }
 
 /**
- * @brief ADC1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief ADC1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_ADC1_Init(void)
 {
 
@@ -415,9 +451,9 @@ static void MX_ADC1_Init(void)
   /* USER CODE END ADC1_Init 1 */
 
   /** Common config
-   */
+  */
   hadc1.Instance = ADC1;
-  hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV128;
   hadc1.Init.Resolution = ADC_RESOLUTION_12B;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
@@ -428,7 +464,7 @@ static void MX_ADC1_Init(void)
   hadc1.Init.DiscontinuousConvMode = DISABLE;
   hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
   hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
   hadc1.Init.Overrun = ADC_OVR_DATA_PRESERVED;
   hadc1.Init.OversamplingMode = DISABLE;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
@@ -437,10 +473,10 @@ static void MX_ADC1_Init(void)
   }
 
   /** Configure Regular Channel
-   */
+  */
   sConfig.Channel = ADC_CHANNEL_1;
   sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+  sConfig.SamplingTime = ADC_SAMPLETIME_640CYCLES_5;
   sConfig.SingleDiff = ADC_SINGLE_ENDED;
   sConfig.OffsetNumber = ADC_OFFSET_NONE;
   sConfig.Offset = 0;
@@ -451,13 +487,14 @@ static void MX_ADC1_Init(void)
   /* USER CODE BEGIN ADC1_Init 2 */
 
   /* USER CODE END ADC1_Init 2 */
+
 }
 
 /**
- * @brief DAC1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief DAC1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_DAC1_Init(void)
 {
 
@@ -472,7 +509,7 @@ static void MX_DAC1_Init(void)
   /* USER CODE END DAC1_Init 1 */
 
   /** DAC Initialization
-   */
+  */
   hdac1.Instance = DAC1;
   if (HAL_DAC_Init(&hdac1) != HAL_OK)
   {
@@ -480,7 +517,7 @@ static void MX_DAC1_Init(void)
   }
 
   /** DAC channel OUT1 config
-   */
+  */
   sConfig.DAC_SampleAndHold = DAC_SAMPLEANDHOLD_DISABLE;
   sConfig.DAC_Trigger = DAC_TRIGGER_T6_TRGO;
   sConfig.DAC_HighFrequency = DAC_HIGH_FREQUENCY_INTERFACE_MODE_ABOVE_80MHZ;
@@ -494,13 +531,14 @@ static void MX_DAC1_Init(void)
   /* USER CODE BEGIN DAC1_Init 2 */
 
   /* USER CODE END DAC1_Init 2 */
+
 }
 
 /**
- * @brief I2C1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_I2C1_Init(void)
 {
 
@@ -526,14 +564,14 @@ static void MX_I2C1_Init(void)
   }
 
   /** Configure Analogue filter
-   */
+  */
   if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
   {
     Error_Handler();
   }
 
   /** Configure Digital filter
-   */
+  */
   if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
   {
     Error_Handler();
@@ -541,13 +579,14 @@ static void MX_I2C1_Init(void)
   /* USER CODE BEGIN I2C1_Init 2 */
 
   /* USER CODE END I2C1_Init 2 */
+
 }
 
 /**
- * @brief LPUART1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief LPUART1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_LPUART1_UART_Init(void)
 {
 
@@ -588,13 +627,14 @@ static void MX_LPUART1_UART_Init(void)
   /* USER CODE BEGIN LPUART1_Init 2 */
 
   /* USER CODE END LPUART1_Init 2 */
+
 }
 
 /**
- * @brief USART2 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_USART2_UART_Init(void)
 {
 
@@ -635,13 +675,14 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
+
 }
 
 /**
- * @brief SAI1 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief SAI1 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_SAI1_Init(void)
 {
 
@@ -670,13 +711,14 @@ static void MX_SAI1_Init(void)
   /* USER CODE BEGIN SAI1_Init 2 */
 
   /* USER CODE END SAI1_Init 2 */
+
 }
 
 /**
- * @brief TIM6 Initialization Function
- * @param None
- * @retval None
- */
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_TIM6_Init(void)
 {
 
@@ -707,11 +749,12 @@ static void MX_TIM6_Init(void)
   /* USER CODE BEGIN TIM6_Init 2 */
 
   /* USER CODE END TIM6_Init 2 */
+
 }
 
 /**
- * Enable DMA controller clock
- */
+  * Enable DMA controller clock
+  */
 static void MX_DMA_Init(void)
 {
 
@@ -721,7 +764,7 @@ static void MX_DMA_Init(void)
 
   /* DMA interrupt init */
   /* DMA1_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 5, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 15, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
   /* DMA1_Channel2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 5, 0);
@@ -729,13 +772,14 @@ static void MX_DMA_Init(void)
   /* DMA1_Channel3_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
+
 }
 
 /**
- * @brief GPIO Initialization Function
- * @param None
- * @retval None
- */
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
 static void MX_GPIO_Init(void)
 {
   GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -755,7 +799,7 @@ static void MX_GPIO_Init(void)
   HAL_PWREx_EnableVddIO2();
 
   /*Configure GPIO pins : PF0 PF1 PF2 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_2;
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_OD;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -771,7 +815,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA5 PA6 PA7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+  GPIO_InitStruct.Pin = GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -787,14 +831,15 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB2 PB6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_2 | GPIO_PIN_6;
+  GPIO_InitStruct.Pin = GPIO_PIN_2|GPIO_PIN_6;
   GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PE7 PE8 PE9 PE10
                            PE11 PE12 PE13 */
-  GPIO_InitStruct.Pin = GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13;
+  GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10
+                          |GPIO_PIN_11|GPIO_PIN_12|GPIO_PIN_13;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -802,7 +847,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PE14 PE15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_14 | GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -818,7 +863,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB12 PB13 PB15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_12|GPIO_PIN_13|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -834,7 +879,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PD8 PD9 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -842,7 +887,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PD14 PD15 */
-  GPIO_InitStruct.Pin = GPIO_PIN_14 | GPIO_PIN_15;
+  GPIO_InitStruct.Pin = GPIO_PIN_14|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
@@ -867,7 +912,8 @@ static void MX_GPIO_Init(void)
 
   /*Configure GPIO pins : PC8 PC9 PC10 PC11
                            PC12 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12;
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11
+                          |GPIO_PIN_12;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -875,7 +921,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PA8 PA10 */
-  GPIO_InitStruct.Pin = GPIO_PIN_8 | GPIO_PIN_10;
+  GPIO_InitStruct.Pin = GPIO_PIN_8|GPIO_PIN_10;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -903,7 +949,7 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /*Configure GPIO pins : PB3 PB4 PB5 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_5;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
@@ -924,6 +970,9 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* ==========================================================================
+ * UART RECEPTION: IMU frames from the ESP32 -> imuQueue
+ * ========================================================================== */
 static void parse_byte(uint8_t byte)
 {
   // This is to know our previous button state
@@ -1001,6 +1050,306 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   rx_last = 0;
   HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
 }
+
+/* ==========================================================================
+ * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
+ * ========================================================================== */
+#define AUDIO_FS        16000.0f
+typedef struct {
+  const int16_t *data;
+  uint32_t len;
+  float pos;
+  float depth;
+  float Ep, decay;
+  float gain;
+  uint8_t active;
+} kt_sound_t;
+
+static volatile kt_sound_t kt_sound;
+
+static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
+  float f_base, df_max, tau;
+
+  if (drum == &drum_kick) {
+    f_base = 77.0f;
+    df_max = 25.8f;
+    tau = 0.035f;
+  } else {
+    f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
+  }
+  float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
+  float e_decay = expf(-1.0f / (tau * AUDIO_FS));
+
+  __disable_irq();
+  kt_sound.data = drum->data;
+  kt_sound.len = drum->len;
+  kt_sound.pos = 0.0f;
+  kt_sound.depth = depth;
+  kt_sound.Ep = 1.0f;
+  kt_sound.decay = e_decay;
+  kt_sound.gain = impact_speed;
+  kt_sound.active = (drum->len > 1);
+  __enable_irq();
+}
+
+static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
+  volatile kt_sound_t *vc = &kt_sound;
+  if (!vc->active) return;
+
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t position = (uint32_t)vc->pos;
+    if (position + 1 >= vc->len) {
+      vc->active = 0;
+      return;
+    }
+
+    float frac = vc->pos - (float)position;
+    float s0 = (float)vc->data[position];
+    float s1 = (float)vc->data[position + 1];
+    mix[i] += vc->gain * (s0 + frac * (s1 - s0));
+
+    float rate = 1.0f + vc->depth * vc->Ep;
+    vc->pos += rate;
+    vc->Ep *= vc->decay;
+  }
+}
+
+
+typedef struct {
+  const int16_t *data;
+  uint32_t len;
+  float pos;
+  float depth;
+  float Ep, decay;
+  float Ep_wire, wire_decay;
+  float wire_gain;
+  float gain;
+  uint8_t active;
+} s_sound_t;
+
+static volatile s_sound_t s_sound;
+
+static void SNARE(const drum_t *drum, float impact_speed, float strike_angle, float jerk) {
+
+  float depth   = (25.2f / 192.0f) * impact_speed * impact_speed * strike_angle;
+  float decay = expf(-1.0f / (0.030f * AUDIO_FS));
+  float wire_decay = expf(-1.0f / (0.120f * AUDIO_FS));
+  float wire_gain = 12000.0f * impact_speed * (0.4f + 0.6f * jerk);
+
+  __disable_irq();
+  s_sound.data = drum->data;
+  s_sound.len = drum->len;
+  s_sound.pos = 0.0f;
+  s_sound.depth = depth;
+  s_sound.Ep = 1.0f;
+  s_sound.decay = decay;
+  s_sound.Ep_wire = 1.0f;
+  s_sound.wire_decay = wire_decay;
+  s_sound.wire_gain = wire_gain;
+  s_sound.gain = impact_speed;
+  s_sound.active = (drum->len > 1);
+  __enable_irq();
+}
+
+static void SNARE_fill(float *mix, uint32_t n) {
+  volatile s_sound_t *vc = &s_sound;
+  if (!vc->active) return;
+
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t position = (uint32_t)vc->pos;
+    if (position + 1 >= vc->len) {
+      vc->active = 0;
+      return;
+    }
+
+    float frac = vc->pos - (float)position;
+    float s0 = (float)vc->data[position];
+    float s1 = (float)vc->data[position + 1];
+    float shell = vc->gain * (s0 + frac * (s1 - s0));
+
+    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;
+    float wires = vc->wire_gain * vc->Ep_wire * noise;
+
+    mix[i] += shell + wires;
+
+    float rate = 1.0f + vc->depth * vc->Ep;
+    vc->pos += rate;
+    vc->Ep *= vc->decay;
+    vc->Ep_wire *= vc->wire_decay;
+  }
+}
+
+typedef struct {
+  const int16_t *data;
+  uint32_t len;
+  uint32_t pos;
+  float gain;
+  float Ep_high, high_decay;
+  float Ep_low, low_decay;
+  float high_gain;
+  float low_gain;
+  uint8_t active;
+} c_sound_t;
+
+static volatile c_sound_t c_sound;
+
+static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, float jerk) {
+  float high_tau, low_tau, high_level, low_level;
+
+  if (drum == &drum_crash) {
+    high_tau = 0.020f;
+    low_tau  = 0.8f + (1.6f - 0.8f) * impact_speed;
+    high_level = 8000.0f;
+    low_level = 6000.0f;
+  } else {
+    high_tau = 0.008f;
+    low_tau  = 0.045f;
+    high_level = 8000.0f;
+    low_level = 6000.0f;
+  }
+
+  low_tau *= (1.5f - 0.5f * strike_angle);
+
+  float high_decay = expf(-1.0f / (high_tau * AUDIO_FS));
+  float low_decay  = expf(-1.0f / (low_tau  * AUDIO_FS));
+
+  float high_gain = high_level * impact_speed * (0.3f + 0.7f * jerk);
+  float low_gain  = low_level  * impact_speed;
+
+  __disable_irq();
+  c_sound.data = drum->data;
+  c_sound.len = drum->len;
+  c_sound.pos = 0;
+  c_sound.gain = impact_speed;
+  c_sound.Ep_high = 1.0f;
+  c_sound.high_decay = high_decay;
+  c_sound.Ep_low = 1.0f;
+  c_sound.low_decay = low_decay;
+  c_sound.high_gain = high_gain;
+  c_sound.low_gain = low_gain;
+  c_sound.active = 1;
+  __enable_irq();
+}
+
+static void CYMBAL_fill(float *mix, uint32_t n) {
+  volatile c_sound_t *vc = &c_sound;
+  if (!vc->active) return;
+
+  for (uint32_t i = 0; i < n; i++) {
+    float y = 0.0f;
+    if (vc->pos < vc->len) {
+      y += vc->gain * (float)vc->data[vc->pos];
+      vc->pos++;
+    }
+
+    float noise = 2.0f * (float)rand() / (float)RAND_MAX - 1.0f;
+    y += (vc->high_gain * vc->Ep_high + vc->low_gain * vc->Ep_low) * noise;
+
+    vc->Ep_high *= vc->high_decay;
+    vc->Ep_low  *= vc->low_decay;
+
+    mix[i] += y;
+
+    if (vc->pos >= vc->len && vc->Ep_high < 1e-4f && vc->Ep_low < 1e-4f) {
+      vc->active = 0;
+      return;
+    }
+  }
+}
+
+#define AUDIO_HALF 128
+static int16_t audio_buf[2 * AUDIO_HALF];
+
+static HAL_StatusTypeDef sai_dma_status = HAL_ERROR;
+static volatile uint32_t sai_half_cb = 0, sai_full_cb = 0;
+static volatile int16_t  audio_peak  = 0;
+
+static void play(const drum_t *drum, float jerk, float strike_a, float impact_v ) {
+  static uint8_t audio_started = 0;
+
+  if (!audio_started) {
+    memset(audio_buf, 0, sizeof(audio_buf));
+    sai_dma_status = HAL_SAI_Transmit_DMA(&hsai_BlockA1, (uint8_t *)audio_buf, 2 * AUDIO_HALF);
+    if (sai_dma_status != HAL_OK) {
+      return;
+    }
+    audio_started = 1;
+  }
+
+  if (drum == &drum_kick || drum == &drum_mid_tom) {
+    KICK_AND_TOMS(drum, impact_v, strike_a);
+  } else if (drum == &drum_snare) {
+    SNARE(drum, impact_v, strike_a, jerk);
+  } else if (drum == &drum_closed_hat || drum == &drum_crash) {
+    CYMBAL(drum, impact_v, strike_a, jerk);
+  }
+}
+
+static void audio_fill(int16_t *out, uint32_t n) {
+  float mix[AUDIO_HALF] = {0};
+
+  // Latest ADC reading -> volume (0.0 - 1.0), refreshed once per half-buffer
+  volume = (float)ADC_buf[0] / ADC_FULL_SCALE;
+
+  KICK_AND_TOMS_fill(mix, n);
+  SNARE_fill(mix, n);
+  CYMBAL_fill(mix, n);
+
+  for (uint32_t i = 0; i < n; i++) {
+    float y = volume * mix[i];
+    if (y >  32767.0f) y =  32767.0f;
+    if (y < -32768.0f) y = -32768.0f;
+    out[i] = (int16_t)y;
+
+    int16_t a = (out[i] < 0) ? (int16_t)-out[i] : out[i];
+    if (a > audio_peak) audio_peak = a;
+  }
+}
+
+void HAL_SAI_TxHalfCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai->Instance != SAI1_Block_A) return;
+  sai_half_cb++;
+  audio_fill(&audio_buf[0], AUDIO_HALF);
+}
+
+void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
+  if (hsai->Instance != SAI1_Block_A) return;
+  sai_full_cb++;
+  audio_fill(&audio_buf[AUDIO_HALF], AUDIO_HALF);
+}
+
+// These are arbitrary constants
+#define VMIN 0.25f // may need to calibrate these 
+#define VMAX 4.5f // may need to calibrate this 
+#define EPSILON 1e-6f
+#define JMIN 350.0f // may need to calibrate this
+#define JMAX 6500.0f // may need to calibrate this
+
+
+static void sythesis_generator(const drum_t *drum, vec3_t *v_impact, const vec3_t *j_impact) {
+
+  // Impact speed
+  float speed = sqrtf(v_impact->x * v_impact->x + v_impact->y * v_impact->y + v_impact->z * v_impact->z);
+  float v = (speed - (float)VMIN) / ((float)VMAX - (float)VMIN);
+
+  if (v < 0.0f) v = 0.0f;
+  if (v > 1.0f) v = 1.0f;
+
+  // Strike Angle
+  const float epsilon = 1e-6f;
+  float v_impact_mag = sqrtf(v_impact->x * v_impact->x + v_impact->y * v_impact->y + v_impact->z * v_impact->z);
+  float eta = fabsf(v_impact->z) / (v_impact_mag + epsilon);
+
+  // Impact Jerk
+  float j_mag = sqrtf(j_impact->x * j_impact->x + j_impact->y * j_impact->y + j_impact->z * j_impact->z);
+  float kappa = (j_mag - (float)JMIN) / ((float)JMAX - (float)JMIN);
+
+  if (kappa < 0.0f) kappa = 0.0f;
+  if (kappa > 1.0f) kappa = 1.0f;
+
+  play(drum, kappa, eta, v);
+}
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_ESP_reciever */
@@ -1013,10 +1362,16 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 void ESP_reciever(void *argument)
 {
   /* USER CODE BEGIN 5 */
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
+  // Start UART reception. From here on the hardware does the intake: DMA fills
+  // rx_dma in a circle and HAL_UARTEx_RxEventCallback parses each frame into imuQueue.
+  if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) != HAL_OK) {
+    Error_Handler();
+  }
   /* Infinite loop */
   for (;;)
   {
+    // Nothing to do here: reception runs in the interrupt. The task just sleeps.
+    // rx_bytes / rx_good / rx_bad keep counting and can be watched in the debugger.
     osDelay(1000);
     char line[129];
     imu_msg_t m = rx_latest;
@@ -1252,13 +1607,13 @@ void comp_trans(void *argument)
 }
 
 /**
- * @brief  Period elapsed callback in non blocking mode
- * @note   This function is called  when TIM2 interrupt took place, inside
- * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
- * a global variable "uwTick" used as application time base.
- * @param  htim : TIM handle
- * @retval None
- */
+  * @brief  Period elapsed callback in non blocking mode
+  * @note   This function is called  when TIM2 interrupt took place, inside
+  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+  * a global variable "uwTick" used as application time base.
+  * @param  htim : TIM handle
+  * @retval None
+  */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
@@ -1274,9 +1629,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 /**
- * @brief  This function is executed in case of error occurrence.
- * @retval None
- */
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
@@ -1289,12 +1644,12 @@ void Error_Handler(void)
 }
 #ifdef USE_FULL_ASSERT
 /**
- * @brief  Reports the name of the source file and the source line number
- *         where the assert_param error has occurred.
- * @param  file: pointer to the source file name
- * @param  line: assert_param error line source number
- * @retval None
- */
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
