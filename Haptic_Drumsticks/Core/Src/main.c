@@ -373,7 +373,7 @@ static void MX_ADC1_Init(void)
   */
   sConfig.Channel = ADC_CHANNEL_1;
   sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_2CYCLES_5;
+  sConfig.SamplingTime = ADC_SAMPLETIME_640CYCLES_5;
   sConfig.SingleDiff = ADC_SINGLE_ENDED;
   sConfig.OffsetNumber = ADC_OFFSET_NONE;
   sConfig.Offset = 0;
@@ -661,7 +661,7 @@ static void MX_DMA_Init(void)
 
   /* DMA interrupt init */
   /* DMA1_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 5, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 15, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
   /* DMA1_Channel2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 5, 0);
@@ -1595,104 +1595,7 @@ void comp_trans(void *argument)
       float jerk = (a_mag - a_mag_prev) * 500.0f;   // m/s³
       a_mag_prev = a_mag;                            // save for the next sample
 
-      // ---- Crash velocity ramp: soft -> hard, played once ----
-      // Each step scales speed and jerk together from just above VMIN/JMIN up to
-      // VMAX/JMAX, so every synthesis parameter moves:
-      //   louder (v), longer ring (crash tau grows with v), brighter + more noise (kappa)
-      static uint8_t crash_ramp_done = 0;
 
-
-      const float levels[] = { 0.15f, 0.40f, 0.70f, 1.00f };   // soft ... hard
-      for (uint32_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
-        float t = levels[k];
-        float speed = (float)VMIN + t * ((float)VMAX - (float)VMIN);   // m/s
-        float jmag  = (float)JMIN + t * ((float)JMAX - (float)JMIN);   // m/s³
-
-        // Straight down (eta = 1), so only strength changes between steps
-        vec3_t test_v = { .x = 0.0f, .y = 0.0f, .z = -speed };
-        vec3_t test_j = { .x = 0.0f, .y = 0.0f, .z =  jmag  };
-        sythesis_generator(&drum_crash, &test_v, &test_j);
-
-        char line[80];
-        int len = snprintf(line, sizeof(line), "Played Crash: %ld\n", (long)levels[k]);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
-        // Harder crashes ring longer, so wait longer before the next step
-        osDelay(2500 + (uint32_t)(2500.0f * t));
-      }
-
-      for (uint32_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
-        float t = levels[k];
-        float speed = (float)VMIN + t * ((float)VMAX - (float)VMIN);   // m/s
-        float jmag  = (float)JMIN + t * ((float)JMAX - (float)JMIN);   // m/s³
-
-        // Straight down (eta = 1), so only strength changes between steps
-        vec3_t test_v = { .x = 0.0f, .y = 0.0f, .z = -speed };
-        vec3_t test_j = { .x = 0.0f, .y = 0.0f, .z =  jmag  };
-        sythesis_generator(&drum_kick, &test_v, &test_j);
-
-        char line[80];
-        int len = snprintf(line, sizeof(line), "Played Kick: %ld\n", (long)levels[k]);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
-        // Harder crashes ring longer, so wait longer before the next step
-        osDelay(2500 + (uint32_t)(2500.0f * t));
-      }
-
-      for (uint32_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
-        float t = levels[k];
-        float speed = (float)VMIN + t * ((float)VMAX - (float)VMIN);   // m/s
-        float jmag  = (float)JMIN + t * ((float)JMAX - (float)JMIN);   // m/s³
-
-        // Straight down (eta = 1), so only strength changes between steps
-        vec3_t test_v = { .x = 0.0f, .y = 0.0f, .z = -speed };
-        vec3_t test_j = { .x = 0.0f, .y = 0.0f, .z =  jmag  };
-        sythesis_generator(&drum_closed_hat, &test_v, &test_j);
-
-        char line[80];
-        int len = snprintf(line, sizeof(line), "Played Close Hat: %ld\n", (long)levels[k]);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
-        // Harder crashes ring longer, so wait longer before the next step
-        osDelay(2500 + (uint32_t)(2500.0f * t));
-      }
-
-      for (uint32_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
-        float t = levels[k];
-        float speed = (float)VMIN + t * ((float)VMAX - (float)VMIN);   // m/s
-        float jmag  = (float)JMIN + t * ((float)JMAX - (float)JMIN);   // m/s³
-
-        // Straight down (eta = 1), so only strength changes between steps
-        vec3_t test_v = { .x = 0.0f, .y = 0.0f, .z = -speed };
-        vec3_t test_j = { .x = 0.0f, .y = 0.0f, .z =  jmag  };
-        sythesis_generator(&drum_mid_tom, &test_v, &test_j);
-
-        char line[80];
-        int len = snprintf(line, sizeof(line), "Played Mid Tom: %ld\n", (long)levels[k]);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
-        // Harder crashes ring longer, so wait longer before the next step
-        osDelay(2500 + (uint32_t)(2500.0f * t));
-      }
-
-
-      for (uint32_t k = 0; k < sizeof(levels) / sizeof(levels[0]); k++) {
-        float t = levels[k];
-        float speed = (float)VMIN + t * ((float)VMAX - (float)VMIN);   // m/s
-        float jmag  = (float)JMIN + t * ((float)JMAX - (float)JMIN);   // m/s³
-
-        // Straight down (eta = 1), so only strength changes between steps
-        vec3_t test_v = { .x = 0.0f, .y = 0.0f, .z = -speed };
-        vec3_t test_j = { .x = 0.0f, .y = 0.0f, .z =  jmag  };
-        sythesis_generator(&drum_snare, &test_v, &test_j);
-
-        char line[80];
-        int len = snprintf(line, sizeof(line), "Played Snare: %ld\n", (long)levels[k]);
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-
-        // Harder crashes ring longer, so wait longer before the next step
-        osDelay(2500 + (uint32_t)(2500.0f * t));
-      }
 
 
 
