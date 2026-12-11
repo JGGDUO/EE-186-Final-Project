@@ -1557,8 +1557,8 @@ void comp_trans(void *argument)
 
   // Drum samples: the arrays are raw bytes, read them as 16-bit samples
   // (the _len values are in bytes, 2 bytes per sample)
-  drum_kick.data  = (const int16_t *)kick;
-  drum_kick.len   = kick_len / 2;
+  drum_kick.data  = (const int16_t *)new_kick;
+  drum_kick.len   = new_kick_len / 2;
   drum_kick.drum_id = "kick";
 
   drum_snare.data = (const int16_t *)snare;

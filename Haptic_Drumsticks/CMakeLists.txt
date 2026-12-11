@@ -45,7 +45,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
-    Core/drum_samples_c/kick_raw.c
+    Core/drum_samples_c/new_kick_raw.c
     Core/drum_samples_c/snare.c
     Core/drum_samples_c/closed-hat_raw.c
     Core/drum_samples_c/mid-tom_raw.c
