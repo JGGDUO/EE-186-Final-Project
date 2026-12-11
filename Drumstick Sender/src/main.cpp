@@ -6,7 +6,7 @@
 #include <Wire.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <Adafruit_MPU6050.h>
+#include <FastIMU.h>
 #include <Adafruit_DRV2605.h>
 
 // variables
@@ -59,7 +59,8 @@ static_assert(sizeof(haptic_pkt_t) == 5, "haptic_pkt_t must be 5 bytes (PROTOCOL
 imu_pkt_t pkt;
 uint8_t tx_seq = 0;
 esp_now_peer_info_t peerInfo;
-Adafruit_MPU6050 mpu = Adafruit_MPU6050();
+MPU6050 imu;        // FastIMU driver: init and configuration of the IMU
+calData imu_cal = {0}; // valid = false: no on-stick bias correction, the STM32 calibrates (gyro bias + CAL button)
 Adafruit_DRV2605 drv;
 
 // Haptic request from the receive callback (Wi-Fi task) to loop().
@@ -104,7 +105,9 @@ static int16_t be16(const uint8_t *b)
 }
 
 // One 14-byte burst read from ACCEL_XOUT_H: ax ay az, temp (skipped), gx gy gz.
-// Returns false if the I2C transfer fails.
+// Returns false if the I2C transfer fails. Kept instead of FastIMU's imu.update(): that one
+// can't report an I2C error (a loose wire would send stale/garbage samples the STM32 could
+// read as a hit), and it converts to float g/dps when the protocol wants raw counts.
 static bool read_mpu_raw(imu_pkt_t *p)
 {
   uint8_t b[14];
@@ -168,17 +171,18 @@ void setup(){
   //Button Pin is D2
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.printf("\n[stick] STICK_ID=%d, button pin GPIO%d\n", STICK_ID, BUTTON_PIN);
-  if(!mpu.begin())
-  {
-    while(true){
-      Serial.println("Could not find a valid MPU6050 sensor, check wiring!");
-      delay(1000);
-    }
+  // FastIMU: checks WHO_AM_I, resets the chip, then we set the exact config the STM32 is tuned for.
+  // Same register settings as before (Adafruit lib): +-16 g, +-2000 dps, DLPF_CFG 2 (94/98 Hz), 1 kHz sample rate.
+  int imu_err;
+  while ((imu_err = imu.init(imu_cal, MPU_ADDR)) != 0) {
+    Serial.printf("Could not find a valid MPU6050 sensor (FastIMU init error %d), check wiring!\n", imu_err);
+    delay(1000);
   }
   Serial.println("MPU6050 found");
-  mpu.setAccelerometerRange(MPU6050_RANGE_16_G);
-  mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
-  mpu.setFilterBandwidth(MPU6050_BAND_94_HZ);
+  if (imu.setAccelRange(16) != 0 || imu.setGyroRange(2000) != 0 ||
+      imu.setGyroODR(1000) != 1000 || imu.setGyroLPF(98) != 98) {
+    Serial.println("[stick] WARNING: MPU6050 config not applied as expected");
+  }
   Serial.println("[stick] MPU6050 OK");
 
   // Haptic driver at 0x5A, same I2C bus as the IMU
