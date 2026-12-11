@@ -13,6 +13,15 @@ uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 //Left Stick is 0 and Right Stick is 1
 const int STICK_ID = 1;
 const int BUTTON_PIN = 4;
+
+// Debug prints over USB serial (115200)
+#define DEBUG_PRINT 1        // 0 = turn off all the extra debug prints
+#define DEBUG_IMU_EVERY 50   // print IMU values every N loops (~0.5 s)
+#define DEBUG_STATS_MS 1000  // print send/recv stats this often
+
+// debug counters (callbacks only count, loop() prints)
+volatile uint32_t dbg_send_ok = 0, dbg_send_fail = 0, dbg_send_err = 0;
+volatile uint32_t dbg_recv_total = 0, dbg_recv_bad_len = 0, dbg_recv_bad_sum = 0, dbg_recv_other_id = 0;
 // Structure example to send data
 // Must match the receiver structure
 typedef struct struct_message
@@ -49,19 +58,27 @@ uint32_t buzz_start = 0;
 void OnDataSent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
   if(status == ESP_NOW_SEND_FAIL) {
-    Serial.println("Delivery Fail");
+    dbg_send_fail++;
+  } else {
+    dbg_send_ok++;
   }
 }
 
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len)
 {
+  dbg_recv_total++;
   if(len != sizeof(hit_cmd)) {
+    dbg_recv_bad_len++;
     return;
   }
   hit_cmd cmd;
   memcpy(&cmd, incomingData, sizeof(cmd));
   // check checksum and that this hit is for this stick
-  if(cmd.checksum == (uint8_t)(cmd.id + cmd.strength) && cmd.id == STICK_ID) {
+  if(cmd.checksum != (uint8_t)(cmd.id + cmd.strength)) {
+    dbg_recv_bad_sum++;
+  } else if(cmd.id != STICK_ID) {
+    dbg_recv_other_id++;
+  } else {
     hit_strength = cmd.strength;
     hit_flag = true;
   }
@@ -70,18 +87,21 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
 void setup(){
   Serial.begin(115200);
   delay(2000);
+  Serial.printf("\n=== Drumstick sender boot, STICK_ID=%d (%s) ===\n", STICK_ID, STICK_ID == 0 ? "left" : "right");
 
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
+  Serial.printf("I2C started SDA=%d SCL=%d\n", SDA, SCL);
   //Button Pin is D2
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   myData.id = STICK_ID;
   if(!mpu.begin())
   {
     while(true){
-      Serial.println("Could not find a valid LSM303 sensor, check wiring!");
+      Serial.println("Could not find a valid MPU6050 sensor, check wiring!");
       delay(1000);
     }
   }
+  Serial.println("MPU6050 found");
   mpu.setAccelerometerRange(MPU6050_RANGE_16_G);
   mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
   mpu.setFilterBandwidth(MPU6050_BAND_94_HZ);
@@ -89,13 +109,18 @@ void setup(){
   // Haptic driver at 0x5A, same I2C bus as the IMU
   if(!drv.begin(&Wire)) {
     Serial.println("Could not find DRV2605L");
+  } else {
+    Serial.println("DRV2605L found");
   }
   // 0 to 255 means off to full
   drv.writeRegister8(DRV2605_REG_CONTROL3, drv.readRegister8(DRV2605_REG_CONTROL3) | 0x08);
   drv.setMode(DRV2605_MODE_REALTIME);
 
   WiFi.mode(WIFI_STA);
-  
+  Serial.printf("My MAC: %s  WiFi channel: %d\n", WiFi.macAddress().c_str(), WiFi.channel());
+  Serial.printf("Peer MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                BROADCAST[0], BROADCAST[1], BROADCAST[2], BROADCAST[3], BROADCAST[4], BROADCAST[5]);
+
   // Init ESP-NOW
   if (esp_now_init() != ESP_OK) {
     Serial.println("Error initializing ESP-NOW");
@@ -116,6 +141,7 @@ void setup(){
     Serial.println("Failed to add peer");
     return;
   }
+  Serial.printf("ESP-NOW ready, sending %d-byte packets\n", (int)sizeof(myData));
 }
 
 
@@ -155,7 +181,38 @@ void loop()
   esp_err_t result = esp_now_send(BROADCAST, (uint8_t *)&myData, sizeof(myData));
 
   if (result != ESP_OK) {
-    Serial.println("Error sending the data");
+    dbg_send_err++;
+#if DEBUG_PRINT
+    Serial.printf("Error sending the data: %s\n", esp_err_to_name(result));
+#endif
   }
+
+#if DEBUG_PRINT
+  // Button edges
+  static uint8_t prev_btn = 0;
+  if (myData.calib_int != prev_btn) {
+    Serial.printf("button %s\n", myData.calib_int ? "PRESSED (CAL)" : "released");
+    prev_btn = myData.calib_int;
+  }
+
+  // Raw IMU values (the same counts the STM32 receives)
+  static uint32_t loop_count = 0;
+  if (++loop_count >= DEBUG_IMU_EVERY) {
+    loop_count = 0;
+    Serial.printf("imu a=(%d,%d,%d) g=(%d,%d,%d) btn=%u\n",
+                  myData.ax, myData.ay, myData.az, myData.gx, myData.gy, myData.gz, myData.calib_int);
+  }
+
+  // Link stats once a second
+  static uint32_t last_stats = 0;
+  if (millis() - last_stats >= DEBUG_STATS_MS) {
+    last_stats = millis();
+    Serial.printf("[stats] sent ok=%lu fail=%lu err=%lu | recv=%lu bad_len=%lu bad_sum=%lu other_id=%lu\n",
+                  dbg_send_ok, dbg_send_fail, dbg_send_err,
+                  dbg_recv_total, dbg_recv_bad_len, dbg_recv_bad_sum, dbg_recv_other_id);
+    dbg_send_ok = dbg_send_fail = dbg_send_err = 0;
+    dbg_recv_total = dbg_recv_bad_len = dbg_recv_bad_sum = dbg_recv_other_id = 0;
+  }
+#endif
   delay(10);
 }

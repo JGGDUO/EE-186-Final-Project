@@ -32,6 +32,7 @@
 #include "stm32l4xx_hal_uart.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 /* USER CODE END Includes */
 
@@ -144,6 +145,12 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define HIT_LOCKOUT_MS  120U   // minimum time between hits
 #define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
 #define BOTH_HIT_WINDOW_MS 60U  // both sticks hitting the inner zone within this = kick
+
+// Debug prints over LPUART1 (ST-Link virtual COM port, 115200 baud)
+#define DEBUG_PRINT      1     // 0 = all debug prints off
+#define DEBUG_RX_STATS   1     // 1 = once-a-second UART receive stats from the ESP
+#define DEBUG_ATTITUDE   1     // 1 = periodic roll/pitch/yaw/zone per stick
+#define DEBUG_ATT_EVERY  50    // print attitude every N samples per stick (~0.5 s at 100 Hz)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -187,6 +194,9 @@ static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+static volatile uint32_t rx_uart_err;                 // UART error callbacks (debug)
+static volatile uint32_t rx_bad_id;                   // frames with a good checksum but bad id (debug)
+static osMutexId_t dbgMutex;                          // keeps lines from two tasks from interleaving
 
 // ADC: DMA writes the latest conversion(s) here continuously
 static volatile uint16_t ADC_buf[ADC_CONVERSIONS];
@@ -216,6 +226,26 @@ void comp_trans(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+// printf-style debug line out LPUART1. Task context only (never call from an ISR).
+static void dbg(const char *fmt, ...)
+{
+#if DEBUG_PRINT
+  char line[160];
+  va_list args;
+  va_start(args, fmt);
+  int len = vsnprintf(line, sizeof(line), fmt, args);
+  va_end(args);
+  if (len <= 0) return;
+  if (len > (int)sizeof(line) - 1) len = sizeof(line) - 1;
+  bool locked = (dbgMutex != NULL && osKernelGetState() == osKernelRunning);
+  if (locked) osMutexAcquire(dbgMutex, osWaitForever);
+  HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+  if (locked) osMutexRelease(dbgMutex);
+#else
+  (void)fmt;
+#endif
+}
+
 // Compute roll & pitch (degrees) from the gravity vector.
 static void readAccelAngles(attitude_t *att, float ax_in, float ay_in, float az_in, float *rollAcc, float *pitchAcc)
 {
@@ -319,6 +349,9 @@ int main(void)
   {
     Error_Handler();
   }
+  // dbg("\r\n=== Haptic Drumsticks receiver boot ===\r\n");
+  // dbg("ESP link: USART2 @ %lu baud, debug: LPUART1 @ %lu baud\r\n",
+  //     huart2.Init.BaudRate, hlpuart1.Init.BaudRate);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -326,6 +359,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
+  dbgMutex = osMutexNew(NULL);
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -339,6 +373,7 @@ int main(void)
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
   imuQueue = osMessageQueueNew(8, sizeof(imu_msg_t), NULL);
+  // if (imuQueue == NULL) dbg("ERROR: imuQueue create failed\r\n");
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -991,6 +1026,9 @@ static HAL_StatusTypeDef packer_helper(uint8_t stick_id, uint8_t strength){
   //data package with info about the strength of the stick as well as from whcih stick it was
   uint8_t strength_pkg[5] = {0xAA, 0xFF, stick_id, strength, stick_id + strength};
   int val = HAL_UART_Transmit(&huart2, strength_pkg, sizeof(strength_pkg), 10);
+  if (val != HAL_OK) {
+    // dbg("haptic send FAIL id=%u k=%u status=%d\r\n", stick_id, strength, val);
+  }
   return val;
 }
 
@@ -1057,6 +1095,7 @@ static void parse_byte(uint8_t byte)
       {
         // adds packets w/ bad id to counter
         rx_bad++;
+        rx_bad_id++;
       }
     }
     else
@@ -1086,6 +1125,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance != USART2)
     return;
+  rx_uart_err++;   // printed by the ESPRead task (no printing inside the ISR)
   rx_last = 0;
   HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
 }
@@ -1109,13 +1149,16 @@ static volatile kt_sound_t kt_sound;
 
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
+  float gain_mult;
 
   if (drum == &drum_kick) {
     f_base = 77.0f;
     df_max = 25.8f;
     tau = 0.035f;
+    gain_mult = 2.0f;
   } else {
     f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
+    gain_mult = 1.0f;
   }
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
   float e_decay = expf(-1.0f / (tau * AUDIO_FS));
@@ -1127,7 +1170,7 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   kt_sound.depth = depth;
   kt_sound.Ep = 1.0f;
   kt_sound.decay = e_decay;
-  kt_sound.gain = impact_speed;
+  kt_sound.gain = impact_speed * gain_mult;
   kt_sound.active = (drum->len > 1);
   __enable_irq();
 }
@@ -1522,20 +1565,25 @@ void ESP_reciever(void *argument)
   // Start UART reception. From here on the hardware does the intake: DMA fills
   // rx_dma in a circle and HAL_UARTEx_RxEventCallback parses each frame into imuQueue.
   if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) != HAL_OK) {
+    // dbg("ERROR: USART2 DMA receive start failed\r\n");
     Error_Handler();
   }
+  // dbg("ESPRead: USART2 DMA receive started\r\n");
   /* Infinite loop */
   for (;;)
   {
     // Nothing to do here: reception runs in the interrupt. The task just sleeps.
     // rx_bytes / rx_good / rx_bad keep counting and can be watched in the debugger.
     osDelay(1000);
-    char line[129];
-    imu_msg_t m = rx_latest;
-    int len = snprintf(line, sizeof(line), "bytes=%lu good=%lu bad=%lu id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
-                       rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
-    // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+    // imu_msg_t m = rx_latest;
+#if DEBUG_RX_STATS
+    // dbg("[rx] bytes=%lu good=%lu bad=%lu (bad_id=%lu) uart_err=%lu q=%lu | last id=%d btn=%u a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
+    //     rx_bytes, rx_good, rx_bad, rx_bad_id, rx_uart_err, osMessageQueueGetCount(imuQueue),
+    //     m.id, m.calib_int, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+    // if (rx_bytes == 0) dbg("[rx] WARNING: no bytes from ESP in the last second\r\n");
+#endif
     rx_bytes = rx_good = rx_bad = 0;
+    rx_bad_id = rx_uart_err = 0;
     // m.accel_x, m.accel_y, m.accel_z,
     // m.gyro_x, m.gyro_y, m.gyro_z,
     // m.mag_x, m.mag_y);
@@ -1670,6 +1718,8 @@ void comp_trans(void *argument)
           s->bias_comp = true;
           s->calib = true;
           s->bias = false;
+          // dbg("[stick %d] gyro bias OK: (%d, %d, %d) spread=(%ld, %ld, %ld)\r\n", msg.id,
+          //     (int)s->update.g_x, (int)s->update.g_y, (int)s->update.g_z, diff_gx, diff_gy, diff_gz);
         }
         else
         {
@@ -1677,9 +1727,8 @@ void comp_trans(void *argument)
           s->sum_gy = 0;
           s->sum_gz = 0;
           s->bias_times = 100;
-          char line[129];
-          int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
-          // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+          // dbg("[stick %d] bias retry (keep still): spread = (%ld, %ld, %ld), need <= 50\r\n",
+          //     msg.id, diff_gx, diff_gy, diff_gz);
         }
         s->max_gx = -32768;
         s->max_gy = -32768;
@@ -1696,6 +1745,8 @@ void comp_trans(void *argument)
 
       if (press_flag[msg.id] == 1)
       {
+        // dbg("[stick %d] CAL button pressed%s\r\n", msg.id,
+        //     s->bias_comp ? ", re-zeroing" : " (ignored: gyro bias not done yet)");
         if (s->bias_comp)
         {
           s->sum_ax = 0;
@@ -1741,6 +1792,8 @@ void comp_trans(void *argument)
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         s->calib = false;
+        // dbg("[stick %d] CAL done: roll=%d pitch=%d restMag=%d ready=%d\r\n", msg.id,
+        //     (int)s->att.roll, (int)s->att.pitch, (int)s->att.restMag, s->att.ready);
         // CAL feedback off for now
         // if (s->att.ready)
         // {
@@ -1777,12 +1830,6 @@ void comp_trans(void *argument)
         // Inner zone = within +-25 deg of the CAL heading
         bool inner = (abs(diff_yaw * 10.0f) < 250);
 
-        // Zones per stick, by how far it has turned inward (left stick turning right,
-        // right stick turning left):
-        //   |yaw| < ZONE_CENTER_DEG          -> center drum (hi-hat / mid tom)
-        //   inward >= ZONE_KICK_DEG          -> kick
-        //   anything else past the center    -> stick's other drum (snare / crash)
-        // Convert yaw to "degrees turned left" so the comparison doesn't depend on mounting.
         float left_deg = YAW_POSITIVE_IS_LEFT ? diff_yaw : -diff_yaw;
         bool is_left_stick = (s->update.id == LEFT_STICK_ID);
         float inward_deg = is_left_stick ? -left_deg : left_deg; // >0 = turned toward the other stick
@@ -1794,6 +1841,19 @@ void comp_trans(void *argument)
         } else {
           drum_to_play = is_left_stick ? &drum_snare : &drum_crash;
         }
+
+// #if DEBUG_ATTITUDE
+//         static uint16_t att_print_count[2];
+//         if (++att_print_count[msg.id] >= DEBUG_ATT_EVERY)
+//         {
+//           att_print_count[msg.id] = 0;
+//           // printed as integer tenths of a degree (no float printf needed)
+//           dbg("[stick %d] roll=%d pitch=%d yaw=%d diff_yaw=%d (x0.1 deg) zone=%s stroke=%u\r\n",
+//               msg.id, (int)(s->att.roll * 10.0f), (int)(s->att.pitch * 10.0f),
+//               (int)(s->att.yaw * 10.0f), (int)(diff_yaw * 10.0f),
+//               drum_to_play->drum_id, s->stroke_state);
+//         }
+// #endif
 
         // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked
         uint8_t hit = hit_detect(s, &msg, drum_to_play);
@@ -1808,12 +1868,12 @@ void comp_trans(void *argument)
             play(&drum_kick, 1.0f, 1.0f, 1.0f);   // jerk, strike angle, speed all at max
             other->last_hit_inner = false;        // one kick per pair of hits
             s->last_hit_inner = false;
+            // dbg("[both] double inner hit -> kick at max\r\n");
           }
 
           packer_helper(msg.id, hit);
-          char line[48];
-          int len = snprintf(line, sizeof(line), "hit id=%d k=%u peak_rate=%d\r\n", msg.id, hit, (int)s->peak_rate);
-          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+          // dbg("[stick %d] HIT drum=%s k=%u peak_rate=%d dps diff_yaw=%d (x0.1 deg)\r\n",
+          //     msg.id, drum_to_play->drum_id, hit, (int)s->peak_rate, (int)(diff_yaw * 10.0f));
         }
       }
     }
