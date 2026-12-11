@@ -1331,7 +1331,9 @@ typedef struct {
   uint8_t active;
 } kt_sound_t;
 
-static volatile kt_sound_t kt_sound;
+// One voice per drum (0 = kick, 1 = mid tom) so the left stick's kick and the right
+// stick's mid tom can ring at the same time instead of cutting each other off.
+static volatile kt_sound_t kt_sound[2];
 
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
@@ -1346,20 +1348,20 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
   float e_decay = expf(-1.0f / (tau * AUDIO_FS));
 
+  volatile kt_sound_t *vc = &kt_sound[(drum == &drum_kick) ? 0 : 1];
   __disable_irq();
-  kt_sound.data = drum->data;
-  kt_sound.len = drum->len;
-  kt_sound.pos = 0.0f;
-  kt_sound.depth = depth;
-  kt_sound.Ep = 1.0f;
-  kt_sound.decay = e_decay;
-  kt_sound.gain = impact_speed;
-  kt_sound.active = (drum->len > 1);
+  vc->data = drum->data;
+  vc->len = drum->len;
+  vc->pos = 0.0f;
+  vc->depth = depth;
+  vc->Ep = 1.0f;
+  vc->decay = e_decay;
+  vc->gain = impact_speed;
+  vc->active = (drum->len > 1);
   __enable_irq();
 }
 
-static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
-  volatile kt_sound_t *vc = &kt_sound;
+static void kt_voice_fill(volatile kt_sound_t *vc, float *mix, uint32_t n) {
   if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
@@ -1378,6 +1380,11 @@ static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
     vc->pos += rate;
     vc->Ep *= vc->decay;
   }
+}
+
+static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
+  kt_voice_fill(&kt_sound[0], mix, n);
+  kt_voice_fill(&kt_sound[1], mix, n);
 }
 
 
@@ -1457,7 +1464,9 @@ typedef struct {
   uint8_t active;
 } c_sound_t;
 
-static volatile c_sound_t c_sound;
+// One voice per cymbal (0 = closed hi-hat, 1 = crash) so the left stick's hi-hat and
+// the right stick's crash can ring at the same time.
+static volatile c_sound_t c_sound[2];
 
 static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, float jerk) {
   float high_tau, low_tau, high_level, low_level;
@@ -1482,23 +1491,23 @@ static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, f
   float high_gain = high_level * impact_speed * (0.3f + 0.7f * jerk);
   float low_gain  = low_level  * impact_speed;
 
+  volatile c_sound_t *vc = &c_sound[(drum == &drum_crash) ? 1 : 0];
   __disable_irq();
-  c_sound.data = drum->data;
-  c_sound.len = drum->len;
-  c_sound.pos = 0;
-  c_sound.gain = impact_speed;
-  c_sound.Ep_high = 1.0f;
-  c_sound.high_decay = high_decay;
-  c_sound.Ep_low = 1.0f;
-  c_sound.low_decay = low_decay;
-  c_sound.high_gain = high_gain;
-  c_sound.low_gain = low_gain;
-  c_sound.active = 1;
+  vc->data = drum->data;
+  vc->len = drum->len;
+  vc->pos = 0;
+  vc->gain = impact_speed;
+  vc->Ep_high = 1.0f;
+  vc->high_decay = high_decay;
+  vc->Ep_low = 1.0f;
+  vc->low_decay = low_decay;
+  vc->high_gain = high_gain;
+  vc->low_gain = low_gain;
+  vc->active = 1;
   __enable_irq();
 }
 
-static void CYMBAL_fill(float *mix, uint32_t n) {
-  volatile c_sound_t *vc = &c_sound;
+static void c_voice_fill(volatile c_sound_t *vc, float *mix, uint32_t n) {
   if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
@@ -1521,6 +1530,11 @@ static void CYMBAL_fill(float *mix, uint32_t n) {
       return;
     }
   }
+}
+
+static void CYMBAL_fill(float *mix, uint32_t n) {
+  c_voice_fill(&c_sound[0], mix, n);
+  c_voice_fill(&c_sound[1], mix, n);
 }
 
 #define AUDIO_HALF 128
