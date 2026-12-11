@@ -286,8 +286,97 @@ static void test_reset_counters()
   portEXIT_CRITICAL(&test_mux);
 }
 
-// USB serial commands ('b' = burst, 'r' = reset counters), burst start, and the
-// send schedule: 10 ms, or BURST_PERIOD_US for BURST_N packets during a burst.
+// Local haptic test: queue a buzz exactly like a haptic packet from the STM32 would
+// (same haptic_req hand-off, so loop() drives the motor through the normal path).
+static void test_queue_buzz(uint8_t drive, uint8_t ms)
+{
+  portENTER_CRITICAL(&haptic_mux);
+  haptic_req = HAPTIC_PENDING | ((uint32_t)ms << 8) | drive;
+  portEXIT_CRITICAL(&haptic_mux);
+}
+
+// DRV2605L registers: STATUS (device id in bits 7:5, OVER_TEMP bit 1, OC_DETECT bit 0),
+// MODE (5 = real-time playback), RTP (current drive byte), FEEDBACK (bit 7 = 0 for ERM),
+// CONTROL3 (bit 3 = unsigned RTP, bit 5 = ERM open loop)
+static void test_print_drv()
+{
+  uint8_t st = drv.readRegister8(DRV2605_REG_STATUS);
+  uint8_t mode = drv.readRegister8(DRV2605_REG_MODE);
+  uint8_t rtp = drv.readRegister8(DRV2605_REG_RTPIN);
+  uint8_t fb = drv.readRegister8(DRV2605_REG_FEEDBACK);
+  uint8_t c3 = drv.readRegister8(DRV2605_REG_CONTROL3);
+  uint8_t lib = drv.readRegister8(DRV2605_REG_LIBRARY);
+  uint8_t ratedv = drv.readRegister8(DRV2605_REG_RATEDV);
+  uint8_t clampv = drv.readRegister8(DRV2605_REG_CLAMPV);
+  uint8_t vbat = drv.readRegister8(DRV2605_REG_VBAT);
+  Serial.printf("DRV status=0x%02X (id=%u over_temp=%u overcurrent=%u) mode=0x%02X rtp=0x%02X feedback=0x%02X (%s) control3=0x%02X (unsigned_rtp=%u erm_open_loop=%u)\n",
+                st, st >> 5, (st >> 1) & 1, st & 1, mode, rtp, fb, (fb & 0x80) ? "LRA" : "ERM",
+                c3, (c3 >> 3) & 1, (c3 >> 5) & 1);
+  // VBAT: VDD seen by the driver = VBAT * 5.6 V / 255. ERM open loop: full-scale drive
+  // (RTP 0xFF) = OD_CLAMP * 21.59 mV, limited by VDD.
+  Serial.printf("DRV supply VDD=%.2f V  OD_CLAMP=0x%02X -> full-scale %.2f V  RATED_V=0x%02X  library=%u\n",
+                vbat * 5.6f / 255.0f, clampv, clampv * 0.02159f, ratedv, lib & 0x07);
+}
+
+// Back to real-time playback with the motor off (load 0x80 before entering RTP mode)
+static void test_back_to_rtp()
+{
+  drv.setRealtimeValue(PROTO_RTP_OFF);
+  drv.setMode(DRV2605_MODE_REALTIME);
+}
+
+// Wait for the driver's GO bit to clear (effect or diagnostic finished); false on timeout
+static bool test_wait_go(uint32_t timeout_ms)
+{
+  uint32_t t0 = millis();
+  while (drv.readRegister8(DRV2605_REG_GO) & 0x01) {
+    if (millis() - t0 > timeout_ms) return false;
+    delay(5);
+  }
+  return true;
+}
+
+// The driver's own "Buzz 1 - 100%" effect (ERM library A, effect 47) three times,
+// played by the chip itself: rules our RTP path in or out.
+static void test_play_effect()
+{
+  buzzing = false;
+  drv.setMode(DRV2605_MODE_INTTRIG);
+  drv.selectLibrary(1);
+  drv.setWaveform(0, 47);
+  drv.setWaveform(1, 47);
+  drv.setWaveform(2, 47);
+  drv.setWaveform(3, 0);
+  drv.go();
+  bool done = test_wait_go(3000);
+  test_back_to_rtp();
+  Serial.printf("DRV effect 47 x3 %s\n", done ? "played" : "TIMEOUT");
+}
+
+// The driver's actuator diagnostic: checks the motor for an open or short circuit.
+// Runs with ERM_OPEN_LOOP cleared, then restores CONTROL3 and RTP mode.
+static void test_run_diag()
+{
+  buzzing = false;
+  uint8_t c3 = drv.readRegister8(DRV2605_REG_CONTROL3);
+  drv.writeRegister8(DRV2605_REG_CONTROL3, c3 & ~0x20);
+  drv.setMode(DRV2605_MODE_DIAGNOS);
+  drv.go();
+  bool done = test_wait_go(3000);
+  uint8_t st = drv.readRegister8(DRV2605_REG_STATUS);
+  drv.writeRegister8(DRV2605_REG_CONTROL3, c3);
+  test_back_to_rtp();
+  if (!done) Serial.println("DRV diagnostic TIMEOUT");
+  else Serial.printf("DRV diagnostic %s (status=0x%02X, DIAG_RESULT=%u, over_temp=%u, overcurrent=%u)\n",
+                     (st & 0x08) ? "FAIL: motor open or shorted" : "PASS: motor connected",
+                     st, (st >> 3) & 1, (st >> 1) & 1, st & 1);
+}
+
+// USB serial commands: 'b' = burst, 'r' = reset counters, haptic test: '1' light (0xA0),
+// '2' medium (0xC0), '3' full (0xFF) for 250 ms each, 'h' = a real hit buzz (0xF2, 147 ms,
+// what the STM32 sends for k = 200), 'f' = full drive for 1 s, 'e' = the driver's own
+// buzz effect, 'x' = motor open/short diagnostic, 'd' = print DRV2605L registers.
+// Then the send schedule: 10 ms, or BURST_PERIOD_US for BURST_N packets during a burst.
 static void test_send_tick()
 {
   bool burst = false;
@@ -295,6 +384,18 @@ static void test_send_tick()
     int ch = Serial.read();
     if (ch == 'b') burst = true;
     else if (ch == 'r') test_reset_counters();
+    else if (ch == '1') test_queue_buzz(0xA0, 250);
+    else if (ch == '2') test_queue_buzz(0xC0, 250);
+    else if (ch == '3') test_queue_buzz(0xFF, 250);
+    else if (ch == 'h') test_queue_buzz(0xF2, 147);
+    else if (ch == 'd') test_print_drv();
+    else if (ch == 'f') {
+      drv.setRealtimeValue(0xFF);
+      buzzing = true; buzz_start = millis(); buzz_ms = 1000;
+      Serial.println("haptic drive=0xFF 1000 ms (test)");
+    }
+    else if (ch == 'e') test_play_effect();
+    else if (ch == 'x') test_run_diag();
   }
   portENTER_CRITICAL(&test_mux);
   if (test_burst_req) burst = true;
