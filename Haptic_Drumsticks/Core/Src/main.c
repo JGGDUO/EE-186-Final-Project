@@ -140,6 +140,7 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define SWING_DPS       80.0f // rate that counts as a downstroke
 #define BRAKE_FRACTION  0.70f  // braking once rate <= 70% of the fastest rate
 #define LIFT_DPS        -20.0f // stick coming back up, ready for the next stroke
+#define HIT_MIN_G       1.10f  // minimum |a| (g) during the stop for it to count as a hit
 #define BRAKE_WINDOW_MS 100U   // a stop must reach 1.10 g within this, or no hit
 #define HIT_LOCKOUT_MS  120U   // minimum time between hits
 #define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
@@ -1000,10 +1001,11 @@ static uint8_t strength_calc(int16_t acc_x, int16_t acc_y, int16_t acc_z){
   float square_z = powf((acc_z - 200)/2130.0f, 2.0f);
   float value = sqrtf(square_y + square_z + square_x);
   float strength = 0.0f;
-  if (value < 1.05f){
+  // Below HIT_MIN_G is not a hit (strength 0, no buzz); a stop at HIT_MIN_G gives the smallest buzz (64)
+  if (value < HIT_MIN_G){
     return strength;
   }
-  strength = 64.0f + 68.1f * (value - 1.15f);
+  strength = 64.0f + 68.1f * (value - HIT_MIN_G);
   if (strength > 255.0f){
     return 255;
   } 
