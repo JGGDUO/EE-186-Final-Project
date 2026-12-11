@@ -1,8 +1,8 @@
 #pragma once
 #include <stdint.h>
 
-extern const unsigned char kick[];
-extern const unsigned int  kick_len;
+extern const unsigned char new_kick[];
+extern const unsigned int  new_kick_len;
 extern const unsigned char snare[];
 extern const unsigned int  snare_len;
 extern const unsigned char closed_hat[];
