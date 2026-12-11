@@ -104,6 +104,8 @@ typedef struct
   float brake_g;          // |a| in g when braking started
   float peak_g;           // largest |a| in g while braking
   uint32_t peak_tick;     // tick of that peak
+
+  bool last_hit_inner;    // last hit was in the inner zone (for the both-sticks kick)
 } stick_state;
 
 typedef struct { 
@@ -135,12 +137,13 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 
 #define HIT_SAMPLE_DT  0.010f  // IMU sample period (s), minimum rise time for the jerk
 // Stroke detection
-#define SWING_DPS       100.0f // rate that counts as a downstroke
+#define SWING_DPS       80.0f // rate that counts as a downstroke
 #define BRAKE_FRACTION  0.70f  // braking once rate <= 70% of the fastest rate
 #define LIFT_DPS        -20.0f // stick coming back up, ready for the next stroke
 #define BRAKE_WINDOW_MS 100U   // a stop must reach 1.10 g within this, or no hit
 #define HIT_LOCKOUT_MS  120U   // minimum time between hits
 #define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
+#define BOTH_HIT_WINDOW_MS 60U  // both sticks hitting the inner zone within this = kick
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -1771,6 +1774,9 @@ void comp_trans(void *argument)
         diff_yaw -= (dt / YAW_RECENTER_TAU_S) * diff_yaw;
 
 
+        // Inner zone = within +-25 deg of the CAL heading
+        bool inner = (abs(diff_yaw * 10.0f) < 250);
+
         // Zones per stick, by how far it has turned inward (left stick turning right,
         // right stick turning left):
         //   |yaw| < ZONE_CENTER_DEG          -> center drum (hi-hat / mid tom)
@@ -1788,11 +1794,22 @@ void comp_trans(void *argument)
         } else {
           drum_to_play = is_left_stick ? &drum_snare : &drum_crash;
         }
-        
+
         // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked
         uint8_t hit = hit_detect(s, &msg, drum_to_play);
         if (hit > 0)
         {
+          // Third state: both sticks hit the inner zone at the same time -> kick at max
+          s->last_hit_inner = inner;
+          stick_state *other = &sticks[1 - msg.id];
+          if (inner && other->last_hit_inner &&
+              (s->last_hit_tick - other->last_hit_tick) <= MS_TO_TICKS(BOTH_HIT_WINDOW_MS))
+          {
+            play(&drum_kick, 1.0f, 1.0f, 1.0f);   // jerk, strike angle, speed all at max
+            other->last_hit_inner = false;        // one kick per pair of hits
+            s->last_hit_inner = false;
+          }
+
           packer_helper(msg.id, hit);
           char line[48];
           int len = snprintf(line, sizeof(line), "hit id=%d k=%u peak_rate=%d\r\n", msg.id, hit, (int)s->peak_rate);

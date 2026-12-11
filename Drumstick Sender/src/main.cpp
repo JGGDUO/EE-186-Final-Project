@@ -10,7 +10,8 @@
 //Jimmys uart broadcast {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC}
 uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 //left is 0
-const int STICK_ID = 0;
+//Left Stick is 0 and Right Stick is 1
+const int STICK_ID = 1;
 const int BUTTON_PIN = 4;
 // Structure example to send data
 // Must match the receiver structure
