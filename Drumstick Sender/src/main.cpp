@@ -79,7 +79,7 @@ uint32_t dbg_sent = 0;              // esp_now_send returned OK
 uint32_t dbg_send_err = 0;          // esp_now_send returned an error
 uint32_t dbg_last_print = 0;
 
-// funcitons
+// functions
 // CRC-8/SMBUS: poly 0x07, init 0x00, no reflection, no final XOR. Call with c = 0.
 static uint8_t crc8(const uint8_t *p, size_t n, uint8_t c)
 {

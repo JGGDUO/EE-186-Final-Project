@@ -1625,7 +1625,7 @@ static void sythesis_generator(const drum_t *drum, const vec3_t *w_impact, const
 }
 
 /* ==========================================================================
- * Hit Detection Functions ESP32 Nano -> ESP32 DevKit -> STM32
+ * Hit Detection Functions (stick XIAO ESP32-C3 -> hub ESP32 DevKit -> STM32)
  * ========================================================================== */
 // Accel magnitude in g, same per-axis scaling as strength_calc
 static float accel_g(const imu_msg_t *m)
@@ -1754,7 +1754,8 @@ void ESP_reciever(void *argument)
   for (;;)
   {
     // Reception runs in the interrupt. The task just sleeps, checks RX is still
-    // running, and formats the (cumulative) link counters once a second.
+    // running, and formats the (cumulative) link counters once a second
+    // (uncomment the HAL_UART_Transmit below to print them on LPUART1).
     osDelay(1000);
 
     // Safety net: if an error left RX stopped and the restart in HAL_UART_ErrorCallback
@@ -1780,9 +1781,6 @@ void ESP_reciever(void *argument)
                        m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
     (void)len;
     // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-    // m.accel_x, m.accel_y, m.accel_z,
-    // m.gyro_x, m.gyro_y, m.gyro_z,
-    // m.mag_x, m.mag_y);
   }
   /* USER CODE END 5 */
 }
@@ -1988,7 +1986,7 @@ void comp_trans(void *argument)
         // CAL feedback off for now
         // if (s->att.ready)
         // {
-        //   packer_helper(msg.id, 200);
+        //   haptic_send((uint8_t)msg.id, 200);
         // }
       }
 
