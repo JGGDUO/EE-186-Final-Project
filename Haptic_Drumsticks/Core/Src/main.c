@@ -128,6 +128,10 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
 #define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
 #define YAW_RECENTER_TAU_S 20.0f  // slow pull of yaw back to center, seconds (bigger = slower)
+#define ZONE_CENTER_DEG 25.0f     // |yaw| below this = center drum for each stick
+#define ZONE_KICK_DEG 50.0f       // turned inward at least this far = kick (between center and this = snare/crash)
+#define LEFT_STICK_ID 0           // stick id held in the left hand (other id = right hand)
+#define YAW_POSITIVE_IS_LEFT 1    // 1 if yaw increases when the stick turns left; flip to 0 if kick fires on the wrong side
 
 #define HIT_SAMPLE_DT  0.010f  // IMU sample period (s), minimum rise time for the jerk
 // Stroke detection
@@ -1767,19 +1771,22 @@ void comp_trans(void *argument)
         diff_yaw -= (dt / YAW_RECENTER_TAU_S) * diff_yaw;
 
 
-        if (s->update.id == 0) {
-          if (abs(diff_yaw * 10.0f) < 250) {
-            drum_to_play = &drum_closed_hat;
-          } else {
-            drum_to_play = &drum_snare;
-          }
+        // Zones per stick, by how far it has turned inward (left stick turning right,
+        // right stick turning left):
+        //   |yaw| < ZONE_CENTER_DEG          -> center drum (hi-hat / mid tom)
+        //   inward >= ZONE_KICK_DEG          -> kick
+        //   anything else past the center    -> stick's other drum (snare / crash)
+        // Convert yaw to "degrees turned left" so the comparison doesn't depend on mounting.
+        float left_deg = YAW_POSITIVE_IS_LEFT ? diff_yaw : -diff_yaw;
+        bool is_left_stick = (s->update.id == LEFT_STICK_ID);
+        float inward_deg = is_left_stick ? -left_deg : left_deg; // >0 = turned toward the other stick
 
+        if (fabsf(diff_yaw) < ZONE_CENTER_DEG) {
+          drum_to_play = is_left_stick ? &drum_closed_hat : &drum_mid_tom;
+        } else if (inward_deg >= ZONE_KICK_DEG) {
+          drum_to_play = &drum_kick;
         } else {
-          if (abs(diff_yaw * 10.0f) < 250) {
-            drum_to_play = &drum_mid_tom;
-          } else {
-            drum_to_play = &drum_crash;
-          }
+          drum_to_play = is_left_stick ? &drum_snare : &drum_crash;
         }
         
         // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked

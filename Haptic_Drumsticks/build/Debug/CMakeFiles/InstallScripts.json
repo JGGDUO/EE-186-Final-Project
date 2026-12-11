@@ -1,8 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake",
-		"C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake"
-	],
-	"Parallel" : false
-}
