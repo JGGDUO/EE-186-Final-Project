@@ -1,0 +1,7 @@
+# KiCad lock files, local history, macOS junk
+~*.lck
+*.lck
+.history/
+*-backups/
+fp-info-cache
+.DS_Store
