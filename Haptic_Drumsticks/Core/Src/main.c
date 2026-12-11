@@ -177,9 +177,16 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define PROTO_STICK_RIGHT  1
 #define PROTO_BTN_CAL      0x01
 #define PROTO_RTP_OFF      0x80  // DRV2605L unsigned open-loop RTP: 0x80 = no drive
-#define HAPTIC_HIT_MS      50U   // buzz length sent with every hit (duration_ms)
-// drive = 0x80 + k/2 for hit strength k 0..255 -> 0x80..0xFF, never below 0x80
-#define HAPTIC_DRIVE(k)    ((uint8_t)(PROTO_RTP_OFF + ((uint8_t)(k) >> 1)))
+// Hit buzz, sized so even the lightest hit is clearly felt on the 10 mm 3 V coin ERM
+// (it needs ~30-50 ms just to spin up, and little under ~50 % drive):
+//   drive = 0xC0 + k/4 for hit strength k 1..255 -> 0xD0 (~63 %) at the 1.10 g threshold
+//           (k = 64) up to 0xFF (100 %); k = 0 -> 0x80 (off). Never below 0x80.
+//   duration_ms = 100 + k*60/255 -> ~115 ms at the threshold up to 160 ms for the hardest hit.
+// Never 0 or 0xFF, so it can't look like a TESTING.md ECHO / BURST_START command.
+#define HAPTIC_MIN_MS      100U
+#define HAPTIC_MAX_MS      160U
+#define HAPTIC_DRIVE(k)    ((uint8_t)((uint8_t)(k) == 0U ? PROTO_RTP_OFF : (0xC0U + ((uint8_t)(k) >> 2))))
+#define HAPTIC_MS(k)       ((uint8_t)(HAPTIC_MIN_MS + ((uint32_t)(uint8_t)(k) * (HAPTIC_MAX_MS - HAPTIC_MIN_MS)) / 255U))
 // UART frame: AA 55 type len payload[len] crc8(type, len, payload)
 #define PROTO_SOF0         0xAA
 #define PROTO_SOF1         0x55
@@ -1135,8 +1142,8 @@ static void haptic_send(uint8_t stick_id, uint8_t k)
   uint8_t frame[PROTO_HAPTIC_FRAME_LEN];
 
   pkt.stick_id = stick_id;
-  pkt.drive = HAPTIC_DRIVE(k);          // 0x80 + k/2
-  pkt.duration_ms = HAPTIC_HIT_MS;
+  pkt.drive = HAPTIC_DRIVE(k);          // 0xC0 + k/4 (0x80 for k = 0)
+  pkt.duration_ms = HAPTIC_MS(k);       // 100..160 ms, longer for harder hits
   pkt.seq = haptic_seq++;
   pkt.crc = crc8((const uint8_t *)&pkt, sizeof(pkt) - 1U, 0);
   (void)proto_frame(frame, PROTO_TYPE_HAPTIC, &pkt, (uint8_t)sizeof(pkt));

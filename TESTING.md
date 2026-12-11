@@ -17,13 +17,13 @@ or `#if DIAG_STATS` (STM32), and both default to 0. Wire formats are exactly PRO
 
 No new packet types. The hub sends test commands as ordinary `haptic_pkt_t` (5 bytes, own CRC)
 with values that are harmless on normal stick firmware: `drive = 0x80` is "motor off".
-STM32 hit buzzes always have `duration_ms = 50` (HAPTIC_HIT_MS), so they never look like these.
+STM32 hit buzzes have `duration_ms` 100..160 (HAPTIC_MS), never 0 or 0xFF, so they never look like these.
 
 | Command | stick_id | drive | duration_ms | seq | Normal stick does | Test stick does |
 |---|---|---|---|---|---|---|
 | ECHO | target | 0x80 | 0 | seq of the IMU packet being echoed | writes "off", nothing moves | round-trip time for that seq |
 | BURST_START | target | 0x80 | 0xFF | burst number | writes "off" for 255 ms, nothing moves | starts a burst (section 3) |
-| real hit | target | >0x80 | 50 | STM32 haptic seq | buzzes | buzzes and counts `hit_rx` |
+| real hit | target | 0xC0..0xFF | 100..160 | STM32 haptic seq | buzzes | buzzes and counts `hit_rx` |
 
 ## 3. Stick test mode (TEST_MODE=1)
 

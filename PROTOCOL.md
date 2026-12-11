@@ -78,7 +78,9 @@ typedef struct __attribute__((packed)) {
 } haptic_pkt_t;              // sizeof == 5 (static_assert it)
 ```
 
-The STM32 maps hit strength k (0..255) to `drive = 0x80 + k/2` and sends `duration_ms = 50`.
+The STM32 maps hit strength k (1..255) to `drive = 0xC0 + k/4` (0xD0 at the 1.10 g threshold,
+k = 64, up to 0xFF) and `duration_ms = 100 + k*60/255` (115..160 ms), so every hit is clearly felt
+on the coin ERM. k = 0 would be 0x80 (off).
 A new packet during a buzz replaces it (new drive, timer restarts). The stick drops a
 packet with drive < 0x80, because that would run the motor in reverse.
 
@@ -119,11 +121,11 @@ packet (16): 01 2a 01 00 08 f0 ff 52 08 a4 00 5c ff 00 00 c2
 frame  (21): aa 55 01 10 01 2a 01 00 08 f0 ff 52 08 a4 00 5c ff 00 00 c2 ca
 ```
 
-Haptic packet `stick_id=0 drive=0xE4 (k=200) duration_ms=50 seq=7`:
+Haptic packet `stick_id=0 drive=0xF2 (k=200) duration_ms=147 seq=7`:
 
 ```
-packet (5):  00 e4 32 07 a3
-frame (10):  aa 55 02 05 00 e4 32 07 a3 34
+packet (5):  00 f2 93 07 71
+frame (10):  aa 55 02 05 00 f2 93 07 71 34
 ```
 
 ## 5. Pins and settings

@@ -120,8 +120,8 @@ static const uint8_t VEC_IMU_PKT[16] = { 0x01, 0x2a, 0x01, 0x00, 0x08, 0xf0, 0xf
                                          0xa4, 0x00, 0x5c, 0xff, 0x00, 0x00, 0xc2 };
 static const uint8_t VEC_IMU_FRAME[21] = { 0xaa, 0x55, 0x01, 0x10, 0x01, 0x2a, 0x01, 0x00, 0x08, 0xf0, 0xff,
                                            0x52, 0x08, 0xa4, 0x00, 0x5c, 0xff, 0x00, 0x00, 0xc2, 0xca };
-static const uint8_t VEC_HAP_PKT[5] = { 0x00, 0xe4, 0x32, 0x07, 0xa3 };
-static const uint8_t VEC_HAP_FRAME[10] = { 0xaa, 0x55, 0x02, 0x05, 0x00, 0xe4, 0x32, 0x07, 0xa3, 0x34 };
+static const uint8_t VEC_HAP_PKT[5] = { 0x00, 0xf2, 0x93, 0x07, 0x71 };
+static const uint8_t VEC_HAP_FRAME[10] = { 0xaa, 0x55, 0x02, 0x05, 0x00, 0xf2, 0x93, 0x07, 0x71, 0x34 };
 
 /* ======================================================================== */
 /* proto: crc8 + proto_frame                                                */
@@ -130,7 +130,7 @@ static void test_crc8(void)
 {
   CHECK_EQ(crc8((const uint8_t *)"123456789", 9, 0), 0xF4);
   CHECK_EQ(crc8(VEC_IMU_PKT, 15, 0), 0xc2);
-  CHECK_EQ(crc8(VEC_HAP_PKT, 4, 0), 0xa3);
+  CHECK_EQ(crc8(VEC_HAP_PKT, 4, 0), 0x71);
   CHECK_EQ(crc8(&VEC_IMU_FRAME[2], 18, 0), 0xca);
   CHECK_EQ(crc8(&VEC_HAP_FRAME[2], 7, 0), 0x34);
   /* running CRC (the parser feeds one byte at a time) == one-shot CRC */
@@ -151,8 +151,9 @@ static void test_proto_frame(void)
   CHECK_EQ(proto_frame(out, PROTO_TYPE_IMU, &ip, sizeof ip), 21);
   CHECK(bytes_eq(out, VEC_IMU_FRAME, 21));
 
-  haptic_pkt_t hp = { .stick_id = 0, .drive = HAPTIC_DRIVE(200), .duration_ms = HAPTIC_HIT_MS, .seq = 7 };
-  CHECK_EQ(hp.drive, 0xE4);
+  haptic_pkt_t hp = { .stick_id = 0, .drive = HAPTIC_DRIVE(200), .duration_ms = HAPTIC_MS(200), .seq = 7 };
+  CHECK_EQ(hp.drive, 0xF2);
+  CHECK_EQ(hp.duration_ms, 147);
   hp.crc = crc8((const uint8_t *)&hp, 4, 0);
   CHECK(bytes_eq((const uint8_t *)&hp, VEC_HAP_PKT, 5));
   CHECK_EQ(proto_frame(out, PROTO_TYPE_HAPTIC, &hp, sizeof hp), PROTO_HAPTIC_FRAME_LEN);
@@ -166,7 +167,8 @@ static void haptic_reset_log(void) { tx_log_n = 0; haptic_tx_sent = 0; haptic_tx
 
 static void check_haptic_frame(int i, uint8_t stick, uint8_t k, uint8_t seq)
 {
-  haptic_pkt_t hp = { .stick_id = stick, .drive = (uint8_t)(0x80 + k / 2), .duration_ms = 50, .seq = seq };
+  haptic_pkt_t hp = { .stick_id = stick, .drive = (uint8_t)(k == 0 ? 0x80 : 0xC0 + k / 4),
+                      .duration_ms = (uint8_t)(100 + k * 60 / 255), .seq = seq };
   hp.crc = crc8((const uint8_t *)&hp, 4, 0);
   uint8_t want[10];
   proto_frame(want, PROTO_TYPE_HAPTIC, &hp, 5);
@@ -199,9 +201,19 @@ static void test_haptic_idle_and_vector(void)
   CHECK_EQ(haptic_tx_sent, 8);
   CHECK_EQ(haptic_tx_drop, 0);
   CHECK_EQ(haptic_txq_count, 0);
-  /* drive mapping limits: k = 0 -> 0x80 (off), k = 255 -> 0xFF */
+  /* drive mapping limits: k = 0 -> 0x80 (off), k = 64 (1.10 g threshold) -> 0xD0, k = 255 -> 0xFF */
   CHECK_EQ(HAPTIC_DRIVE(0), 0x80);
+  CHECK_EQ(HAPTIC_DRIVE(1), 0xC0);
+  CHECK_EQ(HAPTIC_DRIVE(64), 0xD0);
   CHECK_EQ(HAPTIC_DRIVE(255), 0xFF);
+  /* duration: 115 ms at the threshold, 160 ms max, never 0 or 0xFF (TESTING.md commands) */
+  CHECK_EQ(HAPTIC_MS(64), 115);
+  CHECK_EQ(HAPTIC_MS(255), 160);
+  for (int k = 0; k < 256; k++) {
+    CHECK(HAPTIC_DRIVE(k) >= 0x80);
+    CHECK(HAPTIC_MS(k) != 0 && HAPTIC_MS(k) != 0xFF);
+    if (k > 0) CHECK(HAPTIC_DRIVE(k) >= HAPTIC_DRIVE(k - 1) && HAPTIC_MS(k) >= HAPTIC_MS(k - 1));
+  }
   CHECK_EQ(crit_depth, 0);
   CHECK_EQ(crit_max_depth, 1);
 }
@@ -761,7 +773,7 @@ static void test_audio_kick_and_tom_together(void)
   play(&drum_kick, 0.2f, 0.5f, 0.3f);
   CHECK(kt_sound[0].pos == 0.0f);
   CHECK(kt_sound[0].Ep == 1.0f);
-  CHECK(fabsf(kt_sound[0].gain - 0.3f * 2.0f) < 1e-6f);   /* new hit's gain (kick x2) */
+  CHECK(fabsf(kt_sound[0].gain - 0.3f * KICK_GAIN) < 1e-6f);   /* new hit's gain (kick x KICK_GAIN) */
   CHECK(kt_sound[1].pos == tom_pos);
   CHECK_EQ(kt_sound[1].active, 1);
 }
