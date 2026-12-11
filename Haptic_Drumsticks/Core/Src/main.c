@@ -1359,7 +1359,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
  * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
  * ========================================================================== */
 #define AUDIO_FS        16000.0f
-#define KICK_GAIN       0.6f   // new_kick sample peaks ~26k vs ~16k for the others; brings it in line
+#define KICK_GAIN       0.75f  // new_kick sample peaks ~26k vs ~16k for the others; brings it in line
 typedef struct {
   const int16_t *data;
   uint32_t len;
@@ -1376,41 +1376,27 @@ static volatile kt_sound_t kt_sound[2];
 
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
-  float gain_mult;
 
   if (drum == &drum_kick) {
     f_base = 77.0f;
     df_max = 25.8f;
     tau = 0.035f;
-    gain_mult = 2.0f;
   } else {
     f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
-    gain_mult = 1.0f;
   }
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
   float e_decay = expf(-1.0f / (tau * AUDIO_FS));
 
   volatile kt_sound_t *vc = &kt_sound[(drum == &drum_kick) ? 0 : 1];
   __disable_irq();
-<<<<<<< HEAD
-  kt_sound.data = drum->data;
-  kt_sound.len = drum->len;
-  kt_sound.pos = 0.0f;
-  kt_sound.depth = depth;
-  kt_sound.Ep = 1.0f;
-  kt_sound.decay = e_decay;
-  kt_sound.gain = impact_speed * ((drum == &drum_kick) ? KICK_GAIN : 1.0f);
-  kt_sound.active = (drum->len > 1);
-=======
   vc->data = drum->data;
   vc->len = drum->len;
   vc->pos = 0.0f;
   vc->depth = depth;
   vc->Ep = 1.0f;
   vc->decay = e_decay;
-  vc->gain = impact_speed * gain_mult;
+  vc->gain = impact_speed * ((drum == &drum_kick) ? KICK_GAIN : 1.0f);
   vc->active = (drum->len > 1);
->>>>>>> 18e34e6ca3de50a3ce23477e7b6d832a6246cc5d
   __enable_irq();
 }
 
