@@ -15,6 +15,9 @@ typedef struct struct_message
 
 // Create a struct_message called myData
 struct_message myData;
+// Hit frames go to both sticks, each stick keeps only its own id
+uint8_t BROADCAST[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+esp_now_peer_info_t peerInfo;
 
 void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len) {
   if(len != sizeof(myData)) {
@@ -47,10 +50,28 @@ void setup() {
 
   // Once ESPNow is successfully Init, we will register for recv CB to get recv packer info
   esp_now_register_recv_cb(OnDataRecv);
+
+  // Register broadcast peer
+  memcpy(peerInfo.peer_addr, BROADCAST, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+    Serial.println("Failed to add peer");
+  }
 }
 
 void loop() {
-  // put your main code here, to run repeatedly:
-  delay(1000); // Delay to avoid flooding the Serial Monitor
+  // Forward each 5 byte hit frame from the Nucleo: AA FF id strength checksum
+  while (Serial2.available() >= 5) {
+    if (Serial2.peek() != 0xAA) {
+      Serial2.read(); // not the start of a frame, skip it
+    }
+    else {
+      uint8_t frame[5];
+      Serial2.readBytes(frame, 5);
+      esp_now_send(BROADCAST, frame, 5);
+      Serial.printf("hit id=%d k=%d\n", frame[2], frame[3]);
+    }
+  }
+  delay(1);
 }
-
