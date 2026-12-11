@@ -30,7 +30,6 @@
 #include "drum_samples.h"
 #include "stm32l4r5xx.h"
 #include "stm32l4xx_hal_uart.h"
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -64,15 +63,13 @@ typedef struct
   float roll;    // degrees, fused
   float pitch;   // degrees, fused
   float yaw;     // degrees, integrated yawRate (drifts, no magnetometer), reset on CAL
-  float yawRate; // deg/s, bias-corrected
+  float yawRate;  // deg/s, bias-corrected
+  float rollRate; // deg/s, bias-corrected, positive = downstroke on current mounting
   float gyroBiasX, gyroBiasY, gyroBiasZ; // raw gyro counts, from the flat-table bias
   float accelOffX, accelOffY, accelOffZ; // raw counts, kept at 0 (zero comes from CAL pose)
   float restMag;                          // raw counts, |a| measured during CAL (our "1 g")
   float roll0, pitch0;                    // zero captured at the end of CAL
-  float q0, q1, q2, q3;                   // orientation quaternion (sensor -> world), no gimbal lock
-  float heading;                          // deg, direction the stick (sensor X) points, around vertical
-  float elevation;                        // deg, stick tip above (+) / below (-) horizontal
-  uint32_t lastTick;                      // osKernelGetTickCount() of the last update
+  uint32_t lastTick;                     // osKernelGetTickCount() of the last update
   bool ready;                             // true once CAL has seeded the filter
 } attitude_t;
 
@@ -80,7 +77,6 @@ typedef struct
 {
   imu_calib update;
   attitude_t att;
-  uint16_t print_div;
   int32_t max_gz;
   int32_t min_gz;
   int32_t max_gx;
@@ -98,20 +94,17 @@ typedef struct
   bool calib;
   bool bias;
   bool bias_comp;
+  uint8_t stroke_state;   // 0 ready, 1 swinging down, 2 braking, 3 waiting for lift
+  float peak_rate;        // deg/s, fastest rate this stroke
+  uint8_t peak_strength;  // largest strength_calc() while braking
+  uint32_t brake_tick;    // tick when braking started
+  uint32_t last_hit_tick; // tick of the last hit that was sent
 
-  // Air-hit detection: last two samples
-  float v_hist[2];         // tip speed 1 and 2 samples ago, m/s
-  vec3_t w_hist[2];        // angular velocity 1 and 2 samples ago, rad/s
-  uint32_t last_hit_tick;  // osKernelGetTickCount() of the last hit
+  // Jerk of the stop: accel rise from braking start to its peak, over that time
+  float brake_g;          // |a| in g when braking started
+  float peak_g;           // largest |a| in g while braking
+  uint32_t peak_tick;     // tick of that peak
 } stick_state;
-
-
-typedef struct
-{
-  uint8_t drum;
-  uint8_t velocity;
-  char id;
-} hit_t;
 
 typedef struct { 
   const int16_t *data; 
@@ -130,20 +123,20 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define ALPHA 0.98f        // baseline complementary filter weight (gyro trust)
 // (GRAVITY removed: the rest magnitude is measured per stick during CAL, see att.restMag)
 #define ACCEL_TRUST_K 3.0f // higher K = distrust accel faster
-#define MAHONY_KP 2.0f     // accel correction gain (rad/s per rad of tilt error), ~ALPHA 0.98 at 100 Hz
 #define PI_F 3.14159265f
 #define RAD2DEG (180.0f / PI_F)
 #define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
-#define PRINT_EVERY 15         // print every Nth fused sample per stick
 #define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
 #define YAW_RECENTER_TAU_S 20.0f  // slow pull of yaw back to center, seconds (bigger = slower)
 
-// Air-hit detection (tune by printing tip speed while playing)
-#define HIT_MIN_V      0.75f
-#define HIT_DROP       0.87f   
-#define HIT_LOCKOUT_LEFT_MS  110   // id 0: min time between two hits of the left stick
-#define HIT_LOCKOUT_RIGHT_MS 110   // id 1: min time between two hits of the right stick
-#define HIT_SAMPLE_DT  0.010f
+#define HIT_SAMPLE_DT  0.010f  // IMU sample period (s), minimum rise time for the jerk
+// Stroke detection
+#define SWING_DPS       100.0f // rate that counts as a downstroke
+#define BRAKE_FRACTION  0.70f  // braking once rate <= 70% of the fastest rate
+#define LIFT_DPS        -20.0f // stick coming back up, ready for the next stroke
+#define BRAKE_WINDOW_MS 100U   // a stop must reach 1.10 g within this, or no hit
+#define HIT_LOCKOUT_MS  120U   // minimum time between hits
+#define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -188,14 +181,10 @@ static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
 static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
 
-static const int16_t *volatile play_ptr;   // next sample to send
-static volatile uint32_t play_left;        // samples still to send
-
 // ADC: DMA writes the latest conversion(s) here continuously
 static volatile uint16_t ADC_buf[ADC_CONVERSIONS];
 static float volume = 1.0f;                // 0.0 - 1.0, scales audio output
-static volatile uint32_t rx_bytes, rx_good, rx_bad; // debug counters
-volatile static uint8_t press_flag[2] = {0, 0};
+static volatile uint8_t press_flag[2] = {0, 0};
 static imu_msg_t rx_latest;
 /* USER CODE END PV */
 
@@ -231,39 +220,28 @@ static void readAccelAngles(attitude_t *att, float ax_in, float ay_in, float az_
   *pitchAcc = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD2DEG;
 }
 
-// Set the quaternion from att->roll / pitch / yaw (degrees). Call at CAL, after those are set.
-static void attitude_seed(attitude_t *att)
-{
-  float hr = 0.5f * att->roll  / RAD2DEG;
-  float hp = 0.5f * att->pitch / RAD2DEG;
-  float hy = 0.5f * att->yaw   / RAD2DEG;
-  float cr = cosf(hr), sr = sinf(hr);
-  float cp = cosf(hp), sp = sinf(hp);
-  float cy = cosf(hy), sy = sinf(hy);
-
-  att->q0 = cr * cp * cy + sr * sp * sy;
-  att->q1 = sr * cp * cy - cr * sp * sy;
-  att->q2 = cr * sp * cy + sr * cp * sy;
-  att->q3 = cr * cp * sy - sr * sp * cy;
-}
-
-// Integrate gyro, fuse with accel. Updates the quaternion, then att->roll, att->pitch,
-// att->yaw, att->yawRate, att->heading and att->elevation from it.
-// Quaternion (Mahony-style) filter: orientation is tracked as a quaternion, so there is
-// no gimbal lock at +-90 deg pitch. The accelerometer pulls the tilt back toward gravity
-// with the same dynamic trust as before (ignored during swings and hits).
+// Integrate gyro, fuse with accel. Updates att->roll, att->pitch, att->rollRate,
+// att->yawRate and att->yaw. Complementary filter with dynamic accel trust (accel is
+// ignored during swings and hits). Yaw is plain gyro integration (no magnetometer).
 // Inputs are raw counts.
 static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_in,
                            float gx_in, float gy_in, float gz_in, float dt)
 {
-  // --- gyro rates, bias-corrected, rad/s (sensor frame) ---
-  float gx = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS / RAD2DEG;
-  float gy = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS / RAD2DEG;
-  float gz = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS / RAD2DEG;
+  // --- accelerometer angles (absolute reference) ---
+  float rollAcc, pitchAcc;
+  readAccelAngles(att, ax_in, ay_in, az_in, &rollAcc, &pitchAcc);
 
-  float q0 = att->q0, q1 = att->q1, q2 = att->q2, q3 = att->q3;
+  // --- gyro rates, bias-corrected, in deg/s ---
+  att->rollRate = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS;
+  float pitchRate = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS;
+  att->yawRate = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS;
 
-  // --- dynamic accel trust (same as before) ---
+  // --- yaw: plain integration, wrapped to +-180 (drives the drum zones) ---
+  att->yaw += att->yawRate * dt;
+  if (att->yaw >  180.0f) att->yaw -= 360.0f;
+  if (att->yaw < -180.0f) att->yaw += 360.0f;
+
+  // --- dynamic accel trust ---
   float ax = ax_in - att->accelOffX;
   float ay = ay_in - att->accelOffY;
   float az = az_in - att->accelOffZ;
@@ -273,67 +251,11 @@ static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_i
   if (scaled < 0.0f) scaled = 0.0f;
   if (scaled > 1.0f) scaled = 1.0f;
   float trust = 1.0f - scaled;
+  float effAlpha = 1.0f - (1.0f - ALPHA) * trust; // ->1.0 when distrusted
 
-  // --- accel correction: rotate the estimate toward the measured "up" ---
-  if (accelMag > 1.0f && trust > 0.0f)
-  {
-    float inv = 1.0f / accelMag;
-    ax *= inv; ay *= inv; az *= inv;
-
-    // "Up" direction predicted by the current quaternion, in the sensor frame
-    float vx = 2.0f * (q1 * q3 - q0 * q2);
-    float vy = 2.0f * (q0 * q1 + q2 * q3);
-    float vz = q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3;
-
-    // Error = measured x predicted (rotation axis that would line them up)
-    float ex = ay * vz - az * vy;
-    float ey = az * vx - ax * vz;
-    float ez = ax * vy - ay * vx;
-
-    float k = MAHONY_KP * trust;
-    gx += k * ex;
-    gy += k * ey;
-    gz += k * ez;
-  }
-
-  // --- integrate: q_dot = 0.5 * q * (0, g) ---
-  float hdt = 0.5f * dt;
-  float dq0 = (-q1 * gx - q2 * gy - q3 * gz) * hdt;
-  float dq1 = ( q0 * gx + q2 * gz - q3 * gy) * hdt;
-  float dq2 = ( q0 * gy - q1 * gz + q3 * gx) * hdt;
-  float dq3 = ( q0 * gz + q1 * gy - q2 * gx) * hdt;
-  q0 += dq0; q1 += dq1; q2 += dq2; q3 += dq3;
-
-  float n = sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
-  if (n > 0.0f) { q0 /= n; q1 /= n; q2 /= n; q3 /= n; }
-  att->q0 = q0; att->q1 = q1; att->q2 = q2; att->q3 = q3;
-
-  // --- outputs ---
-  // Roll / pitch / yaw (same convention as readAccelAngles). These are still Euler angles,
-  // so near +-90 deg pitch roll and yaw become the same motion and their individual
-  // values jump; the quaternion itself stays correct.
-  float sp = 2.0f * (q0 * q2 - q3 * q1);
-  if (sp >  1.0f) sp =  1.0f;
-  if (sp < -1.0f) sp = -1.0f;
-  att->roll  = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2)) * RAD2DEG;
-  att->pitch = asinf(sp) * RAD2DEG;
-  att->yaw   = atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3)) * RAD2DEG;
-
-  // World vertical rotation rate (deg/s): body rates projected onto "up"
-  float ux = 2.0f * (q1 * q3 - q0 * q2);
-  float uy = 2.0f * (q0 * q1 + q2 * q3);
-  float uz = q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3;
-  att->yawRate = (ux * gx + uy * gy + uz * gz) * RAD2DEG;
-
-  // Gimbal-free stick direction: where the sensor X axis (the stick) points in the world.
-  // Use these for drum zones. Heading is only undefined when the stick is exactly vertical.
-  float fx = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
-  float fy = 2.0f * (q1 * q2 + q0 * q3);
-  float fz = 2.0f * (q1 * q3 - q0 * q2);
-  if (fz >  1.0f) fz =  1.0f;
-  if (fz < -1.0f) fz = -1.0f;
-  att->heading   = atan2f(fy, fx) * RAD2DEG;
-  att->elevation = asinf(fz) * RAD2DEG;
+  // --- complementary filter with adaptive weight ---
+  att->roll = effAlpha * (att->roll + att->rollRate * dt) + (1.0f - effAlpha) * rollAcc;
+  att->pitch = effAlpha * (att->pitch + pitchRate * dt) + (1.0f - effAlpha) * pitchAcc;
 }
 /* USER CODE END 0 */
 
@@ -1057,9 +979,32 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-/* ==========================================================================
- * UART RECEPTION: IMU frames from the ESP32 -> imuQueue
- * ========================================================================== */
+
+static HAL_StatusTypeDef packer_helper(uint8_t stick_id, uint8_t strength){
+  //data package with info about the strength of the stick as well as from whcih stick it was
+  uint8_t strength_pkg[5] = {0xAA, 0xFF, stick_id, strength, stick_id + strength};
+  int val = HAL_UART_Transmit(&huart2, strength_pkg, sizeof(strength_pkg), 10);
+  return val;
+}
+
+static uint8_t strength_calc(int16_t acc_x, int16_t acc_y, int16_t acc_z){
+  float square_x = powf((acc_x/2048.0f), 2.0f);
+  float square_y = powf((acc_y/2048.0f), 2.0f);
+  float square_z = powf((acc_z - 200)/2130.0f, 2.0f);
+  float value = sqrtf(square_y + square_z + square_x);
+  float strength = 0.0f;
+  if (value < 1.05f){
+    return strength;
+  }
+  strength = 64.0f + 68.1f * (value - 1.15f);
+  if (strength > 255.0f){
+    return 255;
+  } 
+  //helps us round up for the strength value
+  return (strength + 0.5);
+}
+
+
 static void parse_byte(uint8_t byte)
 {
   // This is to know our previous button state
@@ -1409,7 +1354,6 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
 // These are arbitrary constants
 #define VMIN 0.25f // may need to calibrate these 
 #define VMAX 2.5f // may need to calibrate this 
-#define EPSILON 1e-6f
 #define JMIN 350.0f // may need to calibrate this
 #define JMAX 6500.0f // may need to calibrate this
 const float distance = 0.5f;   // wrist (pivot) to tip, m: measure your stick
@@ -1450,34 +1394,110 @@ static void sythesis_generator(const drum_t *drum, const vec3_t *w_impact, const
 /* ==========================================================================
  * Hit Detection Functions ESP32 Nano -> ESP32 DevKit -> STM32
  * ========================================================================== */
-// Determines wether its a hit, if it is ssynthesis a sound based on impact velocity and change in acceleration
-static void detect_and_play_hit(const vec3_t *w, stick_state *s, uint32_t now, drum_t* drum) {
-  float speed = distance * sqrtf(w->y * w->y + w->z * w->z);
+// Accel magnitude in g, same per-axis scaling as strength_calc
+static float accel_g(const imu_msg_t *m)
+{
+  float x = m->ax / 2048.0f;
+  float y = m->ay / 2048.0f;
+  float z = (m->az - 200) / 2130.0f;
+  return sqrtf(x * x + y * y + z * z);
+}
 
-  int k = (s->v_hist[0] > s->v_hist[1]) ? 0 : 1;
-  float v_before = s->v_hist[k];
-  float drop = v_before - speed;
+// Returns a strength on the sample where a downstroke's sudden stop peaks, 0 otherwise.
+// On that sample it also calls sythesis_generator for `drum`.
+// Must run after updateAttitude so att.rollRate and att.lastTick are current.
+static uint8_t hit_detect(stick_state *s, const imu_msg_t *msg, const drum_t *drum)
+{
+  float rate = s->att.rollRate;
+  uint32_t now = s->att.lastTick;
 
-  float uy = 2.0f * (s->att.q0 * s->att.q1 + s->att.q2 * s->att.q3);
-  float uz = s->att.q0 * s->att.q0 - s->att.q1 * s->att.q1 - s->att.q2 * s->att.q2 + s->att.q3 * s->att.q3;
-  float v_vert = distance * (uy * s->w_hist[k].z - uz * s->w_hist[k].y);
-
-  // Lockout is per stick (each stick has its own last_hit_tick), so left and right
-  // can still hit at the same time; only a repeat from the SAME stick is blocked.
-  uint32_t lockout = (s->update.id == 0) ? HIT_LOCKOUT_LEFT_MS : HIT_LOCKOUT_RIGHT_MS;
-
-  if (v_before > HIT_MIN_V &&
-      drop > HIT_DROP &&
-      v_vert < -0.5f * v_before &&
-      (now - s->last_hit_tick) > lockout)
+  // Waiting for lift (item 4): no new stroke until the stick comes back up
+  if (s->stroke_state == 3)
   {
-    vec3_t j_stop = { 0.0f, 0.0f, drop / (2.0f * HIT_SAMPLE_DT) };
-    sythesis_generator(drum, &s->w_hist[k], &j_stop, s);
-    s->last_hit_tick = now;
+    if (rate < LIFT_DPS)
+    {
+      s->stroke_state = 0;
+    }
+    return 0;
   }
 
-  s->v_hist[1] = s->v_hist[0];  s->w_hist[1] = s->w_hist[0];
-  s->v_hist[0] = speed;         s->w_hist[0] = *w;
+  // Ready: a downstroke starts once the stick rotates down fast enough
+  if (s->stroke_state == 0)
+  {
+    if (rate > SWING_DPS)
+    {
+      s->stroke_state = 1;
+      s->peak_rate = rate;
+    }
+  }
+
+  // Swinging down: track the fastest rate, then watch for braking
+  if (s->stroke_state == 1)
+  {
+    if (rate > s->peak_rate)
+    {
+      s->peak_rate = rate;
+    }
+    else if (rate <= BRAKE_FRACTION * s->peak_rate)
+    {
+      s->stroke_state = 2;
+      s->peak_strength = 0;
+      s->brake_tick = now;
+
+      // Starting point for the jerk
+      s->brake_g = accel_g(msg);
+      s->peak_g = s->brake_g;
+      s->peak_tick = now;
+    }
+  }
+
+  // Braking (item 2): keep the largest k, send it once k starts to fall
+  if (s->stroke_state == 2)
+  {
+    uint8_t k = strength_calc(msg->ax, msg->ay, msg->az);
+
+    // Track the accel peak (in g) and when it happened, for the jerk
+    float g = accel_g(msg);
+    if (g > s->peak_g)
+    {
+      s->peak_g = g;
+      s->peak_tick = now;
+    }
+
+    if (k > s->peak_strength)
+    {
+      s->peak_strength = k;
+    }
+    else if (k < s->peak_strength)
+    {
+      s->stroke_state = 3;
+      if (now - s->last_hit_tick >= MS_TO_TICKS(HIT_LOCKOUT_MS))
+      {
+        // Jerk = accel rise / rise time (m/s^3), at least one sample of rise time
+        float t_rise = (float)(s->peak_tick - s->brake_tick) / (float)osKernelGetTickFreq();
+        if (t_rise < HIT_SAMPLE_DT)
+        {
+          t_rise = HIT_SAMPLE_DT;
+        }
+        float jerk = (s->peak_g - s->brake_g) * 9.81f / t_rise;
+
+        // Impact speed from this stroke's peak swing rate (deg/s -> rad/s), on the axis
+        // synthesis reads as tip speed, so speed = distance * peak rate
+        vec3_t w_impact = { 0.0f, 0.0f, s->peak_rate / RAD2DEG };
+        vec3_t j_impact = { 0.0f, 0.0f, jerk };
+        sythesis_generator(drum, &w_impact, &j_impact, s);
+
+        s->last_hit_tick = now;
+        return s->peak_strength;
+      }
+    }
+    else if (s->peak_strength == 0 && now - s->brake_tick >= MS_TO_TICKS(BRAKE_WINDOW_MS))
+    {
+      // Slow stop (item 3): never reached 1.10 g, so close the stroke silently
+      s->stroke_state = 0;
+    }
+  }
+  return 0;
 }
 
 /* USER CODE END 4 */
@@ -1708,13 +1728,17 @@ void comp_trans(void *argument)
         s->att.roll0 = s->update.roll;
         s->att.pitch0 = s->update.pitch;
         s->att.yaw = 0.0f;
-        attitude_seed(&s->att);   // start the quaternion at this roll/pitch, yaw = 0
         s->att.lastTick = osKernelGetTickCount();
         s->att.ready = (s->att.restMag > 1.0f); // guard against divide-by-zero
-        s->print_div = 0;
+        s->stroke_state = 0; // a stroke open during CAL can't fire afterward
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         s->calib = false;
+        // CAL feedback off for now
+        // if (s->att.ready)
+        // {
+        //   packer_helper(msg.id, 200);
+        // }
       }
 
       // Fused attitude: only once this stick is calibrated and not mid re-zero
@@ -1728,15 +1752,7 @@ void comp_trans(void *argument)
 
         updateAttitude(&s->att, msg.ax, msg.ay, msg.az, msg.gx, msg.gy, msg.gz, dt);
 
-        float w_x = (msg.gx - s->att.gyroBiasX) / GYRO_LSB_PER_DPS / RAD2DEG;
-        float w_y = (msg.gy - s->att.gyroBiasY) / GYRO_LSB_PER_DPS / RAD2DEG;
-        float w_z = (msg.gz - s->att.gyroBiasZ) / GYRO_LSB_PER_DPS / RAD2DEG;
-        vec3_t w = {w_x, w_y, w_z};
-
         drum_t *drum_to_play = NULL;
-
-        float rel_roll = s->att.roll - s->att.roll0;
-        float rel_pitch = s->att.pitch - s->att.pitch0;
 
         // Heading difference: live yaw (gyro bias already removed every sample in updateAttitude)
         // minus the yaw stored at CAL, wrapped to +-180 deg.
@@ -1766,8 +1782,15 @@ void comp_trans(void *argument)
           }
         }
         
-        // Runs every sample; repeats are blocked per stick inside detect_and_play_hit
-        detect_and_play_hit(&w, s, now, drum_to_play);
+        // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked
+        uint8_t hit = hit_detect(s, &msg, drum_to_play);
+        if (hit > 0)
+        {
+          packer_helper(msg.id, hit);
+          char line[48];
+          int len = snprintf(line, sizeof(line), "hit id=%d k=%u peak_rate=%d\r\n", msg.id, hit, (int)s->peak_rate);
+          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        }
       }
     }
   }

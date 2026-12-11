@@ -40,11 +40,11 @@
 1140	1503	8185582564158357	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/timers.c.obj	d40073a14d20dc2b
 955	1493	8185582562303779	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/tasks.c.obj	771948d95cfecc06
 1245	1762	8185582565216017	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os2.c.obj	d0a7775b72a74a13
-32	405	8186517496797219	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-406	765	8186517500535804	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	233	8186551396589471	build.ninja	695d056a73dc6e8
-30	233	8186551396359974	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
-30	233	8186551396489386	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
+33	402	8186628980459963	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
+403	797	8186628984156088	Haptic_Drumsticks.elf	b0d63a52321215eb
+30	233	8186645701459562	build.ninja	695d056a73dc6e8
+30	233	8186645701354479	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
+30	233	8186645701399572	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
 1503	2577	8184567062702226	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai_ex.c.obj	f3e335a157740fc4
 1482	2635	8184567062496564	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai.c.obj	d0232b4a45c25df6
 18	100	8184673442887802	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/kick_raw.c.obj	4a308f13e47b9867
@@ -52,47 +52,11 @@
 27	111	8184673442968363	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/closed-hat_raw.c.obj	1e7af592ce3ebeb9
 31	124	8184673443013613	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/mid-tom_raw.c.obj	50fd253d14778713
 36	152	8184673443056496	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/crash_raw.c.obj	279884d50fa29c3c
-51	1780	8186551581913765	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-1781	3046	8186551599212315	Haptic_Drumsticks.elf	b0d63a52321215eb
-54	1365	8186584140630191	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-1365	2761	8186584153731300	Haptic_Drumsticks.elf	b0d63a52321215eb
-29	391	8186586027908969	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-392	698	8186586031524453	Haptic_Drumsticks.elf	b0d63a52321215eb
-25	418	8186588862874915	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-419	778	8186588866811568	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	418	8186593559877567	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-419	758	8186593563769643	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	412	8186595492719423	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-413	785	8186595496549460	Haptic_Drumsticks.elf	b0d63a52321215eb
-29	398	8186598494022192	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-399	738	8186598497725105	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	396	8186600355010638	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-397	729	8186600358684053	Haptic_Drumsticks.elf	b0d63a52321215eb
-29	389	8186602028307390	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-389	741	8186602031908159	Haptic_Drumsticks.elf	b0d63a52321215eb
-31	396	8186604348816220	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-397	725	8186604352483677	Haptic_Drumsticks.elf	b0d63a52321215eb
-25	361	8186609859396581	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-361	710	8186609862766843	Haptic_Drumsticks.elf	b0d63a52321215eb
-33	409	8186614180703352	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-410	792	8186614184474044	Haptic_Drumsticks.elf	b0d63a52321215eb
-24	398	8186614338519888	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-399	758	8186614342259639	Haptic_Drumsticks.elf	b0d63a52321215eb
-31	387	8186617382621339	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-388	710	8186617386190963	Haptic_Drumsticks.elf	b0d63a52321215eb
-32	452	8186618445734942	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-453	1010	8186618449954750	Haptic_Drumsticks.elf	b0d63a52321215eb
-22	392	8186620782626586	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-392	722	8186620786322958	Haptic_Drumsticks.elf	b0d63a52321215eb
-33	398	8186621826003714	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-398	742	8186621829658872	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	388	8186622803246957	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-389	733	8186622806832933	Haptic_Drumsticks.elf	b0d63a52321215eb
-27	394	8186625108668657	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-395	761	8186625112338012	Haptic_Drumsticks.elf	b0d63a52321215eb
-3	367	8186627334606734	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-367	729	8186627338243376	Haptic_Drumsticks.elf	b0d63a52321215eb
-36	392	8186628158970487	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-392	781	8186628162534530	Haptic_Drumsticks.elf	b0d63a52321215eb
-33	402	8186628980459963	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-403	797	8186628984156088	Haptic_Drumsticks.elf	b0d63a52321215eb
+35	519	8186645701459562	build.ninja	695d056a73dc6e8
+35	519	8186645701459562	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
+35	519	8186645701459562	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
+18	292	8186645703175186	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_msp.c.obj	80ca0f3c6e55245c
+28	385	8186646713882047	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
+386	705	8186646717463181	Haptic_Drumsticks.elf	b0d63a52321215eb
+36	978	8186667604414295	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
+979	1531	8186667613836627	Haptic_Drumsticks.elf	b0d63a52321215eb

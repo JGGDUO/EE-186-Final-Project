@@ -2,20 +2,15 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Wire.h>
-#include <esp_wifi.h>
 #include <esp_now.h>
 #include <Adafruit_MPU6050.h>
+#include <Adafruit_DRV2605.h>
 
 // variables
 //Jimmys uart broadcast {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC}
 uint8_t BROADCAST[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 //left is 0
 const int STICK_ID = 0;
-// struct __attribute__((packed)) Payload {
-//   uint8_t id;
-//   uint32_t sequence;
-
-// };
 const int BUTTON_PIN = 4;
 // Structure example to send data
 // Must match the receiver structure
@@ -27,16 +22,47 @@ typedef struct struct_message
   int16_t gx, gy, gz;
 } struct_message;
 
+// Hit frame from the hub: AA FF id strength checksum
+typedef struct hit_cmd
+{
+  uint8_t header0;
+  uint8_t header1;
+  uint8_t id;
+  uint8_t strength;
+  uint8_t checksum;
+} hit_cmd;
+
 // Create a struct_message called myData
 struct_message myData;
 esp_now_peer_info_t peerInfo;
 Adafruit_MPU6050 mpu = Adafruit_MPU6050();
+Adafruit_DRV2605 drv;
+
+// set when a hit arrives, cleared in loop
+volatile bool hit_flag = false;
+volatile uint8_t hit_strength = 0;
+bool buzzing = false;
+uint32_t buzz_start = 0;
 
 // funcitons
 void OnDataSent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
   if(status == ESP_NOW_SEND_FAIL) {
     Serial.println("Delivery Fail");
+  }
+}
+
+void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, int len)
+{
+  if(len != sizeof(hit_cmd)) {
+    return;
+  }
+  hit_cmd cmd;
+  memcpy(&cmd, incomingData, sizeof(cmd));
+  // check checksum and that this hit is for this stick
+  if(cmd.checksum == (uint8_t)(cmd.id + cmd.strength) && cmd.id == STICK_ID) {
+    hit_strength = cmd.strength;
+    hit_flag = true;
   }
 }
 
@@ -59,6 +85,14 @@ void setup(){
   mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
   mpu.setFilterBandwidth(MPU6050_BAND_94_HZ);
 
+  // Haptic driver at 0x5A, same I2C bus as the IMU
+  if(!drv.begin(&Wire)) {
+    Serial.println("Could not find DRV2605L");
+  }
+  // 0 to 255 means off to full
+  drv.writeRegister8(DRV2605_REG_CONTROL3, drv.readRegister8(DRV2605_REG_CONTROL3) | 0x08);
+  drv.setMode(DRV2605_MODE_REALTIME);
+
   WiFi.mode(WIFI_STA);
   
   // Init ESP-NOW
@@ -69,6 +103,7 @@ void setup(){
 
   // Once ESPNow is successfully Init, get the status of trasnmitted packet
   esp_now_register_send_cb(OnDataSent);
+  esp_now_register_recv_cb(OnDataRecv);
 
   // Register peer
   memcpy(peerInfo.peer_addr, BROADCAST, 6);
@@ -85,6 +120,20 @@ void setup(){
 
 void loop()
 {
+  // Start the buzz when a hit arrives
+  if(hit_flag) {
+    hit_flag = false;
+    Serial.printf("hit k=%d\n", hit_strength);
+    drv.setRealtimeValue(hit_strength);
+    buzzing = true;
+    buzz_start = millis();
+  }
+  // Stop the buzz after 50 ms
+  if(buzzing && millis() - buzz_start >= 50) {
+    drv.setRealtimeValue(0);
+    buzzing = false;
+  }
+
   // Set values to send
   sensors_event_t a, g, temp;
   mpu.getEvent(&a, &g, &temp);
