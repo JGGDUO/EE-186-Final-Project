@@ -49,7 +49,8 @@ typedef struct
   float roll;    // degrees, fused
   float pitch;   // degrees, fused
   float yaw;     // degrees, integrated yawRate (drifts, no magnetometer), reset on CAL
-  float yawRate; // deg/s, bias-corrected
+  float yawRate;  // deg/s, bias-corrected
+  float rollRate; // deg/s, bias-corrected, positive = downstroke on current mounting
   float gyroBiasX, gyroBiasY, gyroBiasZ; // raw gyro counts, from the flat-table bias
   float accelOffX, accelOffY, accelOffZ; // raw counts, kept at 0 (zero comes from CAL pose)
   float restMag;                          // raw counts, |a| measured during CAL (our "1 g")
@@ -80,6 +81,11 @@ typedef struct
   bool calib;
   bool bias;
   bool bias_comp;
+  uint8_t stroke_state;   // 0 ready, 1 swinging down, 2 braking, 3 waiting for lift
+  float peak_rate;        // deg/s, fastest rate this stroke
+  uint8_t peak_strength;  // largest strength_calc() while braking
+  uint32_t brake_tick;    // tick when braking started
+  uint32_t last_hit_tick; // tick of the last hit that was sent
 } stick_state;
 
 typedef struct
@@ -109,6 +115,13 @@ typedef struct
 #define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
 #define PRINT_EVERY 15         // print every Nth fused sample per stick
 #define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
+// Stroke detection
+#define SWING_DPS       100.0f // rate that counts as a downstroke
+#define BRAKE_FRACTION  0.70f  // braking once rate <= 70% of the fastest rate
+#define LIFT_DPS        -20.0f // stick coming back up, ready for the next stroke
+#define BRAKE_WINDOW_MS 100U   // a stop must reach 1.10 g within this, or no hit
+#define HIT_LOCKOUT_MS  120U   // minimum time between hits
+#define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -199,7 +212,7 @@ static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_i
   readAccelAngles(att, ax_in, ay_in, az_in, &rollAcc, &pitchAcc);
 
   // --- gyro rates, bias-corrected, in deg/s ---
-  float rollRate = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS;
+  att->rollRate = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS;
   float pitchRate = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS;
   att->yawRate = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS;
 
@@ -221,7 +234,7 @@ static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_i
   float effAlpha = 1.0f - (1.0f - ALPHA) * trust; // ->1.0 when distrusted
 
   // --- complementary filter with adaptive weight ---
-  att->roll = effAlpha * (att->roll + rollRate * dt) + (1.0f - effAlpha) * rollAcc;
+  att->roll = effAlpha * (att->roll + att->rollRate * dt) + (1.0f - effAlpha) * rollAcc;
   att->pitch = effAlpha * (att->pitch + pitchRate * dt) + (1.0f - effAlpha) * pitchAcc;
 }
 /* USER CODE END 0 */
@@ -924,6 +937,99 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+static HAL_StatusTypeDef packer_helper(uint8_t stick_id, uint8_t strength){
+  //data package with info about the strength of the stick as well as from whcih stick it was
+  uint8_t strength_pkg[5] = {0xAA, 0xFF, stick_id, strength, stick_id + strength};
+  int val = HAL_UART_Transmit(&huart2, strength_pkg, sizeof(strength_pkg), 10);
+  return val;
+}
+
+static uint8_t strength_calc(int16_t acc_x, int16_t acc_y, int16_t acc_z){
+  float square_x = powf((acc_x/2048.0f), 2.0f);
+  float square_y = powf((acc_y/2048.0f), 2.0f);
+  float square_z = powf((acc_z - 200)/2130.0f, 2.0f);
+  float value = sqrtf(square_y + square_z + square_x);
+  float strength = 0.0f;
+  if (value < 1.05f){
+    return strength;
+  }
+  strength = 64.0f + 68.1f * (value - 1.15f);
+  if (strength > 255.0f){
+    return 255;
+  } 
+  //helps us round up for the strength value
+  return (strength + 0.5);
+}
+
+// Returns a strength on the sample where a downstroke's sudden stop peaks, 0 otherwise.
+// Must run after updateAttitude so att.rollRate and att.lastTick are current.
+static uint8_t hit_detect(stick_state *s, const imu_msg_t *msg)
+{
+  float rate = s->att.rollRate;
+  uint32_t now = s->att.lastTick;
+
+  // Waiting for lift (item 4): no new stroke until the stick comes back up
+  if (s->stroke_state == 3)
+  {
+    if (rate < LIFT_DPS)
+    {
+      s->stroke_state = 0;
+    }
+    return 0;
+  }
+
+  // Ready: a downstroke starts once the stick rotates down fast enough
+  if (s->stroke_state == 0)
+  {
+    if (rate > SWING_DPS)
+    {
+      s->stroke_state = 1;
+      s->peak_rate = rate;
+    }
+  }
+
+  // Swinging down: track the fastest rate, then watch for braking
+  if (s->stroke_state == 1)
+  {
+    if (rate > s->peak_rate)
+    {
+      s->peak_rate = rate;
+    }
+    else if (rate <= BRAKE_FRACTION * s->peak_rate)
+    {
+      s->stroke_state = 2;
+      s->peak_strength = 0;
+      s->brake_tick = now;
+    }
+  }
+
+  // Braking (item 2): keep the largest k, send it once k starts to fall
+  if (s->stroke_state == 2)
+  {
+    uint8_t k = strength_calc(msg->ax, msg->ay, msg->az);
+    if (k > s->peak_strength)
+    {
+      s->peak_strength = k;
+    }
+    else if (k < s->peak_strength)
+    {
+      s->stroke_state = 3;
+      if (now - s->last_hit_tick >= MS_TO_TICKS(HIT_LOCKOUT_MS))
+      {
+        s->last_hit_tick = now;
+        return s->peak_strength;
+      }
+    }
+    else if (s->peak_strength == 0 && now - s->brake_tick >= MS_TO_TICKS(BRAKE_WINDOW_MS))
+    {
+      // Slow stop (item 3): never reached 1.10 g, so close the stroke silently
+      s->stroke_state = 0;
+    }
+  }
+  return 0;
+}
+
 static void parse_byte(uint8_t byte)
 {
   // This is to know our previous button state
@@ -1214,6 +1320,7 @@ void comp_trans(void *argument)
         s->att.lastTick = osKernelGetTickCount();
         s->att.ready = (s->att.restMag > 1.0f); // guard against divide-by-zero
         s->print_div = 0;
+        s->stroke_state = 0; // a stroke open during CAL can't fire afterward
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         char line[129];
@@ -1222,6 +1329,11 @@ void comp_trans(void *argument)
                            (int)(s->update.pitch * 10), (int)(s->update.roll * 10), (int)(s->update.yaw * 10));
         HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
         s->calib = false;
+        // CAL feedback off for now
+        // if (s->att.ready)
+        // {
+        //   packer_helper(msg.id, 200);
+        // }
       }
 
       // Fused attitude: only once this stick is calibrated and not mid re-zero
@@ -1234,6 +1346,15 @@ void comp_trans(void *argument)
           dt = MAX_DT_S;
 
         updateAttitude(&s->att, msg.ax, msg.ay, msg.az, msg.gx, msg.gy, msg.gz, dt);
+
+        uint8_t hit = hit_detect(s, &msg);
+        if (hit > 0)
+        {
+          packer_helper(msg.id, hit);
+          char line[48];
+          int len = snprintf(line, sizeof(line), "hit id=%d k=%u peak_rate=%d\r\n", msg.id, hit, (int)s->peak_rate);
+          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        }
 
         if (++s->print_div >= PRINT_EVERY)
         {
