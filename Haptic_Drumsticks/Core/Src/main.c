@@ -22,12 +22,14 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include <stdint.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdbool.h>
 #include "cmsis_os2.h"
 #include "drum_samples.h"
 #include "stm32l4r5xx.h"
+#include "stm32l4xx_hal_uart.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +38,13 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+// Generic Struct to keep track of 3 dimensions (declared first: stick_state uses it)
+typedef struct {
+  float x;
+  float y;
+  float z;
+} vec3_t;
+
 typedef struct
 {
   char id;
@@ -60,6 +69,9 @@ typedef struct
   float accelOffX, accelOffY, accelOffZ; // raw counts, kept at 0 (zero comes from CAL pose)
   float restMag;                          // raw counts, |a| measured during CAL (our "1 g")
   float roll0, pitch0;                    // zero captured at the end of CAL
+  float q0, q1, q2, q3;                   // orientation quaternion (sensor -> world), no gimbal lock
+  float heading;                          // deg, direction the stick (sensor X) points, around vertical
+  float elevation;                        // deg, stick tip above (+) / below (-) horizontal
   uint32_t lastTick;                      // osKernelGetTickCount() of the last update
   bool ready;                             // true once CAL has seeded the filter
 } attitude_t;
@@ -86,6 +98,11 @@ typedef struct
   bool calib;
   bool bias;
   bool bias_comp;
+
+  // Air-hit detection: last two samples
+  float v_hist[2];         // tip speed 1 and 2 samples ago, m/s
+  vec3_t w_hist[2];        // angular velocity 1 and 2 samples ago, rad/s
+  uint32_t last_hit_tick;  // osKernelGetTickCount() of the last hit
 } stick_state;
 
 
@@ -103,13 +120,6 @@ typedef struct {
 } drum_t; // len in samples
 
 drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
-
-// Generic Struct to keep track of 3 dimensions
-typedef struct { 
-  float x;
-  float y;
-  float z;
-} vec3_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -120,11 +130,18 @@ typedef struct {
 #define ALPHA 0.98f        // baseline complementary filter weight (gyro trust)
 // (GRAVITY removed: the rest magnitude is measured per stick during CAL, see att.restMag)
 #define ACCEL_TRUST_K 3.0f // higher K = distrust accel faster
+#define MAHONY_KP 2.0f     // accel correction gain (rad/s per rad of tilt error), ~ALPHA 0.98 at 100 Hz
 #define PI_F 3.14159265f
 #define RAD2DEG (180.0f / PI_F)
 #define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
 #define PRINT_EVERY 15         // print every Nth fused sample per stick
 #define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
+
+// Air-hit detection (tune by printing tip speed while playing)
+#define HIT_MIN_V      1.0f
+#define HIT_DROP       1.0f   
+#define HIT_LOCKOUT_MS 40
+#define HIT_SAMPLE_DT  0.010f
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -212,27 +229,39 @@ static void readAccelAngles(attitude_t *att, float ax_in, float ay_in, float az_
   *pitchAcc = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD2DEG;
 }
 
-// Integrate gyro, fuse with accel. Updates att->roll, att->pitch, att->yawRate, att->yaw.
-// Inputs are raw counts. Angles from atan2 do not care about accel units, and the
-// gyro is converted counts -> deg/s here.
+// Set the quaternion from att->roll / pitch / yaw (degrees). Call at CAL, after those are set.
+static void attitude_seed(attitude_t *att)
+{
+  float hr = 0.5f * att->roll  / RAD2DEG;
+  float hp = 0.5f * att->pitch / RAD2DEG;
+  float hy = 0.5f * att->yaw   / RAD2DEG;
+  float cr = cosf(hr), sr = sinf(hr);
+  float cp = cosf(hp), sp = sinf(hp);
+  float cy = cosf(hy), sy = sinf(hy);
+
+  att->q0 = cr * cp * cy + sr * sp * sy;
+  att->q1 = sr * cp * cy - cr * sp * sy;
+  att->q2 = cr * sp * cy + sr * cp * sy;
+  att->q3 = cr * cp * sy - sr * sp * cy;
+}
+
+// Integrate gyro, fuse with accel. Updates the quaternion, then att->roll, att->pitch,
+// att->yaw, att->yawRate, att->heading and att->elevation from it.
+// Quaternion (Mahony-style) filter: orientation is tracked as a quaternion, so there is
+// no gimbal lock at +-90 deg pitch. The accelerometer pulls the tilt back toward gravity
+// with the same dynamic trust as before (ignored during swings and hits).
+// Inputs are raw counts.
 static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_in,
                            float gx_in, float gy_in, float gz_in, float dt)
 {
-  // --- accelerometer angles (absolute reference) ---
-  float rollAcc, pitchAcc;
-  readAccelAngles(att, ax_in, ay_in, az_in, &rollAcc, &pitchAcc);
+  // --- gyro rates, bias-corrected, rad/s (sensor frame) ---
+  float gx = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS / RAD2DEG;
+  float gy = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS / RAD2DEG;
+  float gz = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS / RAD2DEG;
 
-  // --- gyro rates, bias-corrected, in deg/s ---
-  float rollRate = (gx_in - att->gyroBiasX) / GYRO_LSB_PER_DPS;
-  float pitchRate = (gy_in - att->gyroBiasY) / GYRO_LSB_PER_DPS;
-  att->yawRate = (gz_in - att->gyroBiasZ) / GYRO_LSB_PER_DPS;
+  float q0 = att->q0, q1 = att->q1, q2 = att->q2, q3 = att->q3;
 
-  // --- yaw: plain integration, wrapped to +-180 ---
-  att->yaw += att->yawRate * dt;
-  if (att->yaw > 180.0f) att->yaw -= 360.0f;
-  if (att->yaw < -180.0f) att->yaw += 360.0f;
-
-  // --- dynamic accel trust ---
+  // --- dynamic accel trust (same as before) ---
   float ax = ax_in - att->accelOffX;
   float ay = ay_in - att->accelOffY;
   float az = az_in - att->accelOffZ;
@@ -242,11 +271,67 @@ static void updateAttitude(attitude_t *att, float ax_in, float ay_in, float az_i
   if (scaled < 0.0f) scaled = 0.0f;
   if (scaled > 1.0f) scaled = 1.0f;
   float trust = 1.0f - scaled;
-  float effAlpha = 1.0f - (1.0f - ALPHA) * trust; // ->1.0 when distrusted
 
-  // --- complementary filter with adaptive weight ---
-  att->roll = effAlpha * (att->roll + rollRate * dt) + (1.0f - effAlpha) * rollAcc;
-  att->pitch = effAlpha * (att->pitch + pitchRate * dt) + (1.0f - effAlpha) * pitchAcc;
+  // --- accel correction: rotate the estimate toward the measured "up" ---
+  if (accelMag > 1.0f && trust > 0.0f)
+  {
+    float inv = 1.0f / accelMag;
+    ax *= inv; ay *= inv; az *= inv;
+
+    // "Up" direction predicted by the current quaternion, in the sensor frame
+    float vx = 2.0f * (q1 * q3 - q0 * q2);
+    float vy = 2.0f * (q0 * q1 + q2 * q3);
+    float vz = q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3;
+
+    // Error = measured x predicted (rotation axis that would line them up)
+    float ex = ay * vz - az * vy;
+    float ey = az * vx - ax * vz;
+    float ez = ax * vy - ay * vx;
+
+    float k = MAHONY_KP * trust;
+    gx += k * ex;
+    gy += k * ey;
+    gz += k * ez;
+  }
+
+  // --- integrate: q_dot = 0.5 * q * (0, g) ---
+  float hdt = 0.5f * dt;
+  float dq0 = (-q1 * gx - q2 * gy - q3 * gz) * hdt;
+  float dq1 = ( q0 * gx + q2 * gz - q3 * gy) * hdt;
+  float dq2 = ( q0 * gy - q1 * gz + q3 * gx) * hdt;
+  float dq3 = ( q0 * gz + q1 * gy - q2 * gx) * hdt;
+  q0 += dq0; q1 += dq1; q2 += dq2; q3 += dq3;
+
+  float n = sqrtf(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+  if (n > 0.0f) { q0 /= n; q1 /= n; q2 /= n; q3 /= n; }
+  att->q0 = q0; att->q1 = q1; att->q2 = q2; att->q3 = q3;
+
+  // --- outputs ---
+  // Roll / pitch / yaw (same convention as readAccelAngles). These are still Euler angles,
+  // so near +-90 deg pitch roll and yaw become the same motion and their individual
+  // values jump; the quaternion itself stays correct.
+  float sp = 2.0f * (q0 * q2 - q3 * q1);
+  if (sp >  1.0f) sp =  1.0f;
+  if (sp < -1.0f) sp = -1.0f;
+  att->roll  = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2)) * RAD2DEG;
+  att->pitch = asinf(sp) * RAD2DEG;
+  att->yaw   = atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3)) * RAD2DEG;
+
+  // World vertical rotation rate (deg/s): body rates projected onto "up"
+  float ux = 2.0f * (q1 * q3 - q0 * q2);
+  float uy = 2.0f * (q0 * q1 + q2 * q3);
+  float uz = q0 * q0 - q1 * q1 - q2 * q2 + q3 * q3;
+  att->yawRate = (ux * gx + uy * gy + uz * gz) * RAD2DEG;
+
+  // Gimbal-free stick direction: where the sensor X axis (the stick) points in the world.
+  // Use these for drum zones. Heading is only undefined when the stick is exactly vertical.
+  float fx = 1.0f - 2.0f * (q2 * q2 + q3 * q3);
+  float fy = 2.0f * (q1 * q2 + q0 * q3);
+  float fz = 2.0f * (q1 * q3 - q0 * q2);
+  if (fz >  1.0f) fz =  1.0f;
+  if (fz < -1.0f) fz = -1.0f;
+  att->heading   = atan2f(fy, fx) * RAD2DEG;
+  att->elevation = asinf(fz) * RAD2DEG;
 }
 /* USER CODE END 0 */
 
@@ -1051,6 +1136,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
   HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
 }
 
+
 /* ==========================================================================
  * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
  * ========================================================================== */
@@ -1324,30 +1410,64 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
 #define EPSILON 1e-6f
 #define JMIN 350.0f // may need to calibrate this
 #define JMAX 6500.0f // may need to calibrate this
+const float distance = 0.3f;   // wrist (pivot) to tip, m: measure your stick
+
+static void sythesis_generator(const drum_t *drum, const vec3_t *w_impact, const vec3_t *j_impact, const stick_state *s) {
+
+  // Orientation in radians. Absolute angles (vs gravity), not relative to the CAL pose.
+  // Yaw is not needed: speed and the vertical component don't depend on heading.
+  float roll  = s->att.roll  / RAD2DEG;
+  float pitch = s->att.pitch / RAD2DEG;
+
+  float vtip_y =  w_impact->z * distance;
+  float vtip_z = -w_impact->y * distance;
+
+  float speed = sqrtf(vtip_y * vtip_y + vtip_z * vtip_z);
+  float f_speed = (speed - (float)VMIN) / ((float)VMAX - (float)VMIN);
+
+  if (f_speed < 0.0f) f_speed = 0.0f;
+  if (f_speed > 1.0f) f_speed = 1.0f;
 
 
-static void sythesis_generator(const drum_t *drum, vec3_t *v_impact, const vec3_t *j_impact) {
+  float v_up = vtip_y * sinf(roll) * cosf(pitch) + vtip_z * cosf(roll) * cosf(pitch);
 
-  // Impact speed
-  float speed = sqrtf(v_impact->x * v_impact->x + v_impact->y * v_impact->y + v_impact->z * v_impact->z);
-  float v = (speed - (float)VMIN) / ((float)VMAX - (float)VMIN);
-
-  if (v < 0.0f) v = 0.0f;
-  if (v > 1.0f) v = 1.0f;
-
-  // Strike Angle
   const float epsilon = 1e-6f;
-  float v_impact_mag = sqrtf(v_impact->x * v_impact->x + v_impact->y * v_impact->y + v_impact->z * v_impact->z);
-  float eta = fabsf(v_impact->z) / (v_impact_mag + epsilon);
+  float strike_a = fabsf(v_up) / (speed + epsilon);
+  if (strike_a > 1.0f) strike_a = 1.0f;
 
   // Impact Jerk
   float j_mag = sqrtf(j_impact->x * j_impact->x + j_impact->y * j_impact->y + j_impact->z * j_impact->z);
-  float kappa = (j_mag - (float)JMIN) / ((float)JMAX - (float)JMIN);
+  float jerk = (j_mag - (float)JMIN) / ((float)JMAX - (float)JMIN);
 
-  if (kappa < 0.0f) kappa = 0.0f;
-  if (kappa > 1.0f) kappa = 1.0f;
+  if (jerk < 0.0f) jerk = 0.0f;
+  if (jerk > 1.0f) jerk = 1.0f;
 
-  play(drum, kappa, eta, v);
+  play(drum, jerk, strike_a, f_speed);
+}
+
+/* ==========================================================================
+ * Hit Detection Functions ESP32 Nano -> ESP32 DevKit -> STM32
+ * ========================================================================== */
+// Determines wether its a hit, if it is ssynthesis a sound based on impact velocity and change in acceleration
+static void detect_and_play_hit(const vec3_t *w, stick_state *s, uint32_t now, drum_t* drum) {
+  float speed = distance * sqrtf(w->y * w->y + w->z * w->z);
+
+  int k = (s->v_hist[0] > s->v_hist[1]) ? 0 : 1;
+  float v_before = s->v_hist[k];
+
+  if (v_before > HIT_MIN_V &&
+      v_before - speed > HIT_DROP &&
+      s->w_hist[k].z >= 0.0f &&
+      w->z < s->w_hist[k].z &&
+      (now - s->last_hit_tick) > HIT_LOCKOUT_MS)
+  {
+    vec3_t j_stop = { 0.0f, 0.0f, (v_before - speed) / (2.0f * HIT_SAMPLE_DT) };
+    sythesis_generator(drum, &s->w_hist[k], &j_stop, s);
+    s->last_hit_tick = now;
+  }
+
+  s->v_hist[1] = s->v_hist[0];  s->w_hist[1] = s->w_hist[0];
+  s->v_hist[0] = speed;         s->w_hist[0] = *w;
 }
 
 /* USER CODE END 4 */
@@ -1398,26 +1518,38 @@ void comp_trans(void *argument)
   /* USER CODE BEGIN comp_trans */
   imu_msg_t msg;
 
-  // kick.data  = (const int16_t *)kick;   // read the bytes as 16-bit samples
-  // kick.len   = kick_len / 2;            // the _len is in bytes; 2 bytes per sample
+  // Drum samples: the arrays are raw bytes, read them as 16-bit samples
+  // (the _len values are in bytes, 2 bytes per sample)
+  drum_kick.data  = (const int16_t *)kick;
+  drum_kick.len   = kick_len / 2;
+  drum_kick.drum_id = "kick";
 
-  // snare.data = (const int16_t *)snare;
-  // snare.len  = snare_len / 2;
+  drum_snare.data = (const int16_t *)snare;
+  drum_snare.len  = snare_len / 2;
+  drum_snare.drum_id = "snare";
 
-  // closed_hat.data = (const int16_t *)closed_hat;
-  // closed_hat.len = closed_hat_len / 2;
+  drum_closed_hat.data = (const int16_t *)closed_hat;
+  drum_closed_hat.len  = closed_hat_len / 2;
+  drum_closed_hat.drum_id = "closed_hat";
 
-  // mid_tom.data = (const int16_t *)mid_tom;
-  // mid_tom.len = mid_tom_len / 2;
+  drum_mid_tom.data = (const int16_t *)mid_tom;
+  drum_mid_tom.len  = mid_tom_len / 2;
+  drum_mid_tom.drum_id = "mid_tom";
 
-  // crash.data = (const int16_t *)crash;
-  // crash.len = crash_len / 2;
+  drum_crash.data = (const int16_t *)crash;
+  drum_crash.len  = crash_len / 2;
+  drum_crash.drum_id = "crash";
+
 
   // We have to caluclate the difference between min and max of our bias
   // By checking it we avoid having a huge drift which can impact which zones we are hitting
 
   // Calculating sum in order to find average of our values
   int32_t ouput_counter = 0;
+  vec3_t a_prev;
+  bool have_prev;
+
+
   static stick_state sticks[2];
   for (int i = 0; i < 2; i++){
     sticks[i].update.id = i;
@@ -1566,6 +1698,7 @@ void comp_trans(void *argument)
         s->att.roll0 = s->update.roll;
         s->att.pitch0 = s->update.pitch;
         s->att.yaw = 0.0f;
+        attitude_seed(&s->att);   // start the quaternion at this roll/pitch, yaw = 0
         s->att.lastTick = osKernelGetTickCount();
         s->att.ready = (s->att.restMag > 1.0f); // guard against divide-by-zero
         s->print_div = 0;
@@ -1590,16 +1723,55 @@ void comp_trans(void *argument)
 
         updateAttitude(&s->att, msg.ax, msg.ay, msg.az, msg.gx, msg.gy, msg.gz, dt);
 
-        if (++s->print_div >= PRINT_EVERY)
-        {
-          s->print_div = 0;
-          float rel_roll = s->att.roll - s->att.roll0;
-          float rel_pitch = s->att.pitch - s->att.pitch0;
-          char line[64];
-          int len = snprintf(line, sizeof(line), "id=%d roll=%d pitch=%d yaw=%d\r\n",
-                             msg.id, (int)(rel_roll * 10), (int)(rel_pitch * 10), (int)(s->att.yaw * 10));
-          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        float w_x = (msg.gx - s->att.gyroBiasX) / GYRO_LSB_PER_DPS / RAD2DEG;
+        float w_y = (msg.gy - s->att.gyroBiasY) / GYRO_LSB_PER_DPS / RAD2DEG;
+        float w_z = (msg.gz - s->att.gyroBiasZ) / GYRO_LSB_PER_DPS / RAD2DEG;
+        vec3_t w = {w_x, w_y, w_z};
+
+        drum_t *drum_to_play = NULL;
+
+        s->print_div = 0;
+        float rel_roll = s->att.roll - s->att.roll0;
+        float rel_pitch = s->att.pitch - s->att.pitch0;
+
+        // Heading difference: live yaw (gyro bias already removed every sample in updateAttitude)
+        // minus the yaw stored at CAL, wrapped to +-180 deg.
+        float diff_yaw = s->att.yaw - s->update.yaw;
+        if (diff_yaw >  180.0f) diff_yaw -= 360.0f;
+        if (diff_yaw < -180.0f) diff_yaw += 360.0f;
+  
+
+        if (s->update.id == 0) {
+          if (abs(diff_yaw * 10.0f) < 250) {
+            drum_to_play = &drum_closed_hat;
+          } else {
+            drum_to_play = &drum_snare;
+          }
+
+        } else {
+          if (abs(diff_yaw * 10.0f) < 250) {
+            drum_to_play = &drum_mid_tom;
+          } else {
+            drum_to_play = &drum_crash;
+          }
         }
+
+        detect_and_play_hit(&w, s, now, drum_to_play);
+      
+        // if (++s->print_div >= PRINT_EVERY)
+        // {
+      
+
+
+        //   // // Rate-limited print (~6 Hz per stick). Tenths of a degree (no %f in nano printf).
+        //   // //   difference = heading vs the CAL pose
+        //   // //   yaw_rate   = bias-corrected z rate; at rest this is the leftover bias = the drift rate
+        //   // char line[96];
+        //   // int len = snprintf(line, sizeof(line), "id=%d roll=%ld pitch=%ld difference=%ld yaw_rate=%ld\r\n",
+        //   //                    s->update.id, (long)(rel_roll * 10.0f), (long)(rel_pitch * 10.0f),
+        //   //                    (long)(diff_yaw * 10.0f), (long)(s->att.yawRate * 10.0f));
+        //   // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+        // }
       }
     }
   }
