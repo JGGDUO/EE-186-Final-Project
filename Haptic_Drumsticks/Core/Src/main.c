@@ -410,7 +410,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
-  dbgMutex = osMutexNew(NULL);
+  // dbgMutex = osMutexNew(NULL);   // goes with the dbg() prints, which are commented out (dbgMutex is not declared)
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
