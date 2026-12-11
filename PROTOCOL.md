@@ -132,7 +132,7 @@ frame (10):  aa 55 02 05 00 e4 32 07 a3 34
 |---|---|---|
 | Stick (XIAO ESP32-C3) | I2C SDA / SCL | GPIO6 (D4) / GPIO7 (D5); MPU6050 at 0x68, DRV2605L at 0x5A |
 | Stick | CAL button | GPIO4 (D2), INPUT_PULLUP, pressed = LOW |
-| Stick | STICK_ID | 0 = left, 1 = right; set before flashing each stick |
+| Stick | STICK_ID | 0 = left, 1 = right; set by the PlatformIO environment: flash `left_stick` or `right_stick` |
 | Stick | Hub MAC | `B0:3F:D3:51:EC:AC`; the hub prints its MAC at boot, check that it matches |
 | Hub (ESP32 DevKit V1) | Serial2 RX / TX | GPIO4 / GPIO5 |
 | Hub | Wiring | hub GPIO5 (TX) → STM32 PD6 (USART2_RX); hub GPIO4 (RX) ← STM32 PD5 (USART2_TX); common GND |

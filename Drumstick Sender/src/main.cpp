@@ -13,8 +13,14 @@
 // Hub (ESP32 DevKit V1) MAC; the hub prints its MAC at boot, check that it matches
 uint8_t HUB_MAC[] = {0xB0, 0x3F, 0xD3, 0x51, 0xEC, 0xAC};
 const uint8_t WIFI_CHANNEL = 1;
-//Left Stick is 0 and Right Stick is 1
-const int STICK_ID = 0;
+// Left stick is 0, right stick is 1. Set by the build, not here: in platformio.ini
+// env:left_stick builds 0 and env:right_stick builds 1 (pio run -e right_stick -t upload).
+#ifndef STICK_ID
+#error "STICK_ID not set: build the left_stick or right_stick environment"
+#endif
+#if STICK_ID != 0 && STICK_ID != 1
+#error "STICK_ID must be 0 (left) or 1 (right)"
+#endif
 const int BUTTON_PIN = 4;
 const uint32_t SEND_PERIOD_US = 10000; // one IMU packet every 10 ms
 const uint8_t MPU_ADDR = 0x68;
