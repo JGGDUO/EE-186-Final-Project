@@ -161,8 +161,10 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
 void setup(){
   Serial.begin(115200);
   delay(2000);
+  Serial.printf("\n=== Drumstick sender boot, STICK_ID=%d (%s) ===\n", STICK_ID, STICK_ID == 0 ? "left" : "right");
 
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
+  Serial.printf("I2C started SDA=%d SCL=%d\n", SDA, SCL);
   //Button Pin is D2
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.printf("\n[stick] STICK_ID=%d, button pin GPIO%d\n", STICK_ID, BUTTON_PIN);
@@ -173,6 +175,7 @@ void setup(){
       delay(1000);
     }
   }
+  Serial.println("MPU6050 found");
   mpu.setAccelerometerRange(MPU6050_RANGE_16_G);
   mpu.setGyroRange(MPU6050_RANGE_2000_DEG);
   mpu.setFilterBandwidth(MPU6050_BAND_94_HZ);

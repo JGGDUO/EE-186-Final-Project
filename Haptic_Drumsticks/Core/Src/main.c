@@ -400,6 +400,9 @@ int main(void)
   {
     Error_Handler();
   }
+  // dbg("\r\n=== Haptic Drumsticks receiver boot ===\r\n");
+  // dbg("ESP link: USART2 @ %lu baud, debug: LPUART1 @ %lu baud\r\n",
+  //     huart2.Init.BaudRate, hlpuart1.Init.BaudRate);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -407,6 +410,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
+  dbgMutex = osMutexNew(NULL);
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -1337,13 +1341,16 @@ static volatile kt_sound_t kt_sound[2];
 
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
+  float gain_mult;
 
   if (drum == &drum_kick) {
     f_base = 77.0f;
     df_max = 25.8f;
     tau = 0.035f;
+    gain_mult = 2.0f;
   } else {
     f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
+    gain_mult = 1.0f;
   }
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
   float e_decay = expf(-1.0f / (tau * AUDIO_FS));
@@ -1356,7 +1363,7 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   vc->depth = depth;
   vc->Ep = 1.0f;
   vc->decay = e_decay;
-  vc->gain = impact_speed;
+  vc->gain = impact_speed * gain_mult;
   vc->active = (drum->len > 1);
   __enable_irq();
 }
@@ -1762,8 +1769,10 @@ void ESP_reciever(void *argument)
   // Start UART reception. From here on the hardware does the intake: DMA fills
   // rx_dma in a circle and HAL_UARTEx_RxEventCallback parses each frame into imuQueue.
   if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) != HAL_OK) {
+    // dbg("ERROR: USART2 DMA receive start failed\r\n");
     Error_Handler();
   }
+  // dbg("ESPRead: USART2 DMA receive started\r\n");
   /* Infinite loop */
   for (;;)
   {
@@ -1926,6 +1935,8 @@ void comp_trans(void *argument)
           s->bias_comp = true;
           s->calib = true;
           s->bias = false;
+          // dbg("[stick %d] gyro bias OK: (%d, %d, %d) spread=(%ld, %ld, %ld)\r\n", msg.id,
+          //     (int)s->update.g_x, (int)s->update.g_y, (int)s->update.g_z, diff_gx, diff_gy, diff_gz);
         }
         else
         {
@@ -1933,9 +1944,8 @@ void comp_trans(void *argument)
           s->sum_gy = 0;
           s->sum_gz = 0;
           s->bias_times = 100;
-          char line[129];
-          int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
-          // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+          // dbg("[stick %d] bias retry (keep still): spread = (%ld, %ld, %ld), need <= 50\r\n",
+          //     msg.id, diff_gx, diff_gy, diff_gz);
         }
         s->max_gx = -32768;
         s->max_gy = -32768;
@@ -1952,6 +1962,8 @@ void comp_trans(void *argument)
 
       if (press_flag[msg.id] == 1)
       {
+        // dbg("[stick %d] CAL button pressed%s\r\n", msg.id,
+        //     s->bias_comp ? ", re-zeroing" : " (ignored: gyro bias not done yet)");
         if (s->bias_comp)
         {
           s->sum_ax = 0;
@@ -1997,6 +2009,8 @@ void comp_trans(void *argument)
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         s->calib = false;
+        // dbg("[stick %d] CAL done: roll=%d pitch=%d restMag=%d ready=%d\r\n", msg.id,
+        //     (int)s->att.roll, (int)s->att.pitch, (int)s->att.restMag, s->att.ready);
         // CAL feedback off for now
         // if (s->att.ready)
         // {
@@ -2033,12 +2047,6 @@ void comp_trans(void *argument)
         // Inner zone = within +-25 deg of the CAL heading
         bool inner = (abs(diff_yaw * 10.0f) < 250);
 
-        // Zones per stick, by how far it has turned inward (left stick turning right,
-        // right stick turning left):
-        //   |yaw| < ZONE_CENTER_DEG          -> center drum (hi-hat / mid tom)
-        //   inward >= ZONE_KICK_DEG          -> kick
-        //   anything else past the center    -> stick's other drum (snare / crash)
-        // Convert yaw to "degrees turned left" so the comparison doesn't depend on mounting.
         float left_deg = YAW_POSITIVE_IS_LEFT ? diff_yaw : -diff_yaw;
         bool is_left_stick = (s->update.id == LEFT_STICK_ID);
         float inward_deg = is_left_stick ? -left_deg : left_deg; // >0 = turned toward the other stick
@@ -2050,6 +2058,19 @@ void comp_trans(void *argument)
         } else {
           drum_to_play = is_left_stick ? &drum_snare : &drum_crash;
         }
+
+// #if DEBUG_ATTITUDE
+//         static uint16_t att_print_count[2];
+//         if (++att_print_count[msg.id] >= DEBUG_ATT_EVERY)
+//         {
+//           att_print_count[msg.id] = 0;
+//           // printed as integer tenths of a degree (no float printf needed)
+//           dbg("[stick %d] roll=%d pitch=%d yaw=%d diff_yaw=%d (x0.1 deg) zone=%s stroke=%u\r\n",
+//               msg.id, (int)(s->att.roll * 10.0f), (int)(s->att.pitch * 10.0f),
+//               (int)(s->att.yaw * 10.0f), (int)(diff_yaw * 10.0f),
+//               drum_to_play->drum_id, s->stroke_state);
+//         }
+// #endif
 
         // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked
         uint8_t hit = hit_detect(s, &msg, drum_to_play);
@@ -2064,6 +2085,7 @@ void comp_trans(void *argument)
             play(&drum_kick, 1.0f, 1.0f, 1.0f);   // jerk, strike angle, speed all at max
             other->last_hit_inner = false;        // one kick per pair of hits
             s->last_hit_inner = false;
+            // dbg("[both] double inner hit -> kick at max\r\n");
           }
 
           haptic_send((uint8_t)msg.id, hit);   // non-blocking, PROTOCOL.md v2 HAPTIC frame
