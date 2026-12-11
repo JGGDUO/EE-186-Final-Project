@@ -1,5 +1,5 @@
 // This is the C3 Sender Chip
-// Moves data only: sends the raw MPU6050 registers to the hub every 10 ms and
+// Moves data only: sends the raw MPU6500 registers to the hub every 10 ms and
 // writes the drive byte the STM32 chose to the DRV2605L. Wire format: PROTOCOL.md (v2).
 #include <Arduino.h>
 #include <WiFi.h>
@@ -21,6 +21,11 @@ const uint8_t WIFI_CHANNEL = 1;
 #if STICK_ID != 0 && STICK_ID != 1
 #error "STICK_ID must be 0 (left) or 1 (right)"
 #endif
+// Pipeline test build (TESTING.md section 3): env:left_stick_test / env:right_stick_test.
+// Every test feature is inside #if TEST_MODE; the normal builds are unchanged.
+#ifndef TEST_MODE
+#define TEST_MODE 0
+#endif
 const int BUTTON_PIN = 4;
 const uint32_t SEND_PERIOD_US = 10000; // one IMU packet every 10 ms
 const uint8_t MPU_ADDR = 0x68;
@@ -38,8 +43,8 @@ typedef struct __attribute__((packed)) {
   uint8_t stick_id;          // 0 = left, 1 = right
   uint8_t seq;               // +1 per packet from this stick, wraps 255 -> 0
   uint8_t buttons;           // bit0 = CAL button held (1 = pressed)
-  int16_t ax, ay, az;        // raw MPU6050 ACCEL_*OUT registers (0x3B..), +-16 g (2048 LSB/g)
-  int16_t gx, gy, gz;        // raw MPU6050 GYRO_*OUT registers (0x43..), +-2000 dps (16.4 LSB/dps)
+  int16_t ax, ay, az;        // raw MPU6500 ACCEL_*OUT registers (0x3B..), +-16 g (2048 LSB/g)
+  int16_t gx, gy, gz;        // raw MPU6500 GYRO_*OUT registers (0x43..), +-2000 dps (16.4 LSB/dps)
   uint8_t crc;               // crc8 of bytes 0..14
 } imu_pkt_t;
 static_assert(sizeof(imu_pkt_t) == 16, "imu_pkt_t must be 16 bytes (PROTOCOL.md v2)");
@@ -59,7 +64,17 @@ static_assert(sizeof(haptic_pkt_t) == 5, "haptic_pkt_t must be 5 bytes (PROTOCOL
 imu_pkt_t pkt;
 uint8_t tx_seq = 0;
 esp_now_peer_info_t peerInfo;
-MPU6050 imu;        // FastIMU driver: init and configuration of the IMU
+// FastIMU driver for the MPU6500 (WHO_AM_I 0x70) on the sticks' MPU-9250/6500 boards.
+// Only the 3-axis accelerometer and 3-axis gyro are used.
+MPU6500 imu;
+const char *imu_chip = "none";   // "MPU6500" once init succeeded
+const uint8_t MPU_REG_SMPLRT_DIV = 0x19;
+const uint8_t MPU_REG_CONFIG = 0x1A;
+const uint8_t MPU_REG_GYRO_CONFIG = 0x1B;
+const uint8_t MPU_REG_ACCEL_CONFIG = 0x1C;
+const uint8_t MPU_REG_ACCEL_CONFIG2 = 0x1D; // accel DLPF
+const uint8_t MPU_REG_WHO_AM_I = 0x75;
+const uint8_t WHO_AM_I_MPU6500 = 0x70;
 calData imu_cal = {0}; // valid = false: no on-stick bias correction, the STM32 calibrates (gyro bias + CAL button)
 Adafruit_DRV2605 drv;
 
@@ -81,10 +96,45 @@ volatile uint32_t dbg_fail = 0;     // send callback: no ack from hub
 volatile uint32_t dbg_rx_hit = 0;   // haptic packets for this stick
 volatile uint32_t dbg_rx_other = 0; // wrong length, other stick, or drive < 0x80
 volatile uint32_t dbg_rx_bad = 0;   // bad CRC
-uint32_t dbg_i2c_err = 0;           // MPU6050 burst read failed, sample not sent
+uint32_t dbg_i2c_err = 0;           // MPU6500 burst read failed, sample not sent
 uint32_t dbg_sent = 0;              // esp_now_send returned OK
 uint32_t dbg_send_err = 0;          // esp_now_send returned an error
 uint32_t dbg_last_print = 0;
+
+#if TEST_MODE
+// Test commands are ordinary haptic packets with drive = 0x80 (TESTING.md section 2)
+const uint8_t TEST_ECHO_DURATION = 0;       // ECHO: seq = seq of the IMU packet echoed
+const uint8_t TEST_BURST_DURATION = 0xFF;   // BURST_START
+const uint32_t BURST_N = 200;               // packets per burst
+const uint32_t BURST_PERIOD_US = 2000;      // 500 Hz during a burst
+const uint32_t TEST_RTT_MAX_US = 500000;    // older echoes are ignored
+const int TEST_IMU_TRIES = 3;               // then continue with synthetic samples
+const uint32_t TEST_BOOT_REPRINT_MS = 3000; // USB CDC may connect after the first boot line
+
+// Filled in setup(), printed in the boot line
+bool test_imu_ok = false;
+bool test_drv_ok = false;
+bool test_peer_ok = false;
+char test_i2c_list[96] = "none";
+uint32_t test_boot_print_ms = 0;
+bool test_boot_reprinted = false;
+
+// Shared with the Wi-Fi task (OnDataRecv); all read and written under test_mux
+portMUX_TYPE test_mux = portMUX_INITIALIZER_UNLOCKED;
+uint32_t test_send_us[256] = {0}; // micros() when each seq was sent, 0 = unknown
+uint32_t test_echo_rx = 0;
+uint32_t test_rtt_n = 0;
+uint32_t test_rtt_min = 0;
+uint32_t test_rtt_max = 0;
+uint64_t test_rtt_sum = 0;
+uint32_t test_hit_rx = 0;
+bool test_burst_req = false;
+
+// loop() only
+uint32_t test_burst_left = 0; // packets left in the current burst, 0 = idle
+uint32_t test_bursts = 0;
+uint32_t test_synth_n = 0;    // synthetic sample counter
+#endif
 
 // functions
 // CRC-8/SMBUS: poly 0x07, init 0x00, no reflection, no final XOR. Call with c = 0.
@@ -126,6 +176,197 @@ static bool read_mpu_raw(imu_pkt_t *p)
   return true;
 }
 
+// One IMU register read directly; -1 if the chip does not answer
+static int read_mpu_reg(uint8_t reg)
+{
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return -1;
+  if (Wire.requestFrom(MPU_ADDR, (uint8_t)1) != 1) return -1;
+  return Wire.read();
+}
+
+// FastIMU init of the MPU6500: checks WHO_AM_I == 0x70, resets and wakes the chip.
+// Returns 0 on success. *who = WHO_AM_I read directly for messages (-1 = no answer).
+static int imu_init(int *who)
+{
+  imu_chip = "none";
+  *who = read_mpu_reg(MPU_REG_WHO_AM_I);
+  int err = imu.init(imu_cal, MPU_ADDR);
+  if (err == 0) imu_chip = "MPU6500";
+  return err;
+}
+
+// WHO_AM_I for messages: "0x70", or "none" if the chip did not answer
+static String who_str(int who)
+{
+  if (who < 0) return String("none");
+  char b[8];
+  snprintf(b, sizeof(b), "0x%02X", who & 0xFF);
+  return String(b);
+}
+
+// The exact config the STM32 is tuned for: +-16 g (2048 LSB/g), +-2000 dps (16.4 LSB/dps),
+// 1 kHz sample rate (SMPLRT_DIV 0), gyro DLPF_CFG 2 (92 Hz, FCHOICE_B = 00) and accel
+// A_DLPF_CFG 2 in ACCEL_CONFIG2 (92 Hz). Reads the registers back, prints them in one line,
+// returns true if all match.
+static bool imu_configure()
+{
+  bool ok = imu.setAccelRange(16) == 0 && imu.setGyroRange(2000) == 0 &&
+            imu.setGyroODR(1000) == 1000 && imu.setGyroLPF(98) == 98 &&
+            imu.setAccelLPF(92) == 92;
+
+  int smplrt = read_mpu_reg(MPU_REG_SMPLRT_DIV);
+  int config = read_mpu_reg(MPU_REG_CONFIG);
+  int gyro = read_mpu_reg(MPU_REG_GYRO_CONFIG);
+  int accel = read_mpu_reg(MPU_REG_ACCEL_CONFIG);
+  int accel2 = read_mpu_reg(MPU_REG_ACCEL_CONFIG2);
+  ok = ok && smplrt == 0x00 && config >= 0 && (config & 0x07) == 0x02 &&
+       gyro >= 0 && (gyro & 0x1B) == 0x18 && accel >= 0 && (accel & 0x18) == 0x18 &&
+       accel2 >= 0 && (accel2 & 0x0F) == 0x02;
+
+  Serial.printf("[stick] IMU MPU6500 regs SMPLRT_DIV=0x%02X CONFIG=0x%02X GYRO_CONFIG=0x%02X ACCEL_CONFIG=0x%02X ACCEL_CONFIG2=0x%02X %s\n",
+                smplrt & 0xFF, config & 0xFF, gyro & 0xFF, accel & 0xFF, accel2 & 0xFF,
+                ok ? "(config ok)" : "(CONFIG MISMATCH)");
+  return ok;
+}
+
+#if TEST_MODE
+// Synthetic sample when the IMU is missing, so the radio path can still be tested.
+// Deterministic: a slow 6 degree tilt circle, one turn per 400 samples (4 s at 100 Hz),
+// |a| = 2048 counts (1 g) so it never looks like a hit; small matching gyro (~2 dps).
+static void synth_sample(imu_pkt_t *p, uint32_t n)
+{
+  const float two_pi = 6.2831853f;
+  float ph = (float)(n % 400u) * (two_pi / 400.0f);
+  float s = sinf(ph), c = cosf(ph);
+  float ax = 200.0f * s, ay = 200.0f * c;
+  p->ax = (int16_t)lroundf(ax);
+  p->ay = (int16_t)lroundf(ay);
+  p->az = (int16_t)lroundf(sqrtf(2048.0f * 2048.0f - ax * ax - ay * ay));
+  p->gx = (int16_t)lroundf(30.0f * c);
+  p->gy = (int16_t)lroundf(-30.0f * s);
+  p->gz = 0;
+}
+
+// Addresses that ACK on the I2C bus, e.g. "0x5A,0x68", or "none"
+static void test_i2c_scan()
+{
+  size_t n = 0;
+  test_i2c_list[0] = '\0';
+  for (uint8_t a = 0x08; a < 0x78; a++) {
+    Wire.beginTransmission(a);
+    if (Wire.endTransmission() == 0 && n + 6 < sizeof(test_i2c_list)) {
+      n += snprintf(test_i2c_list + n, sizeof(test_i2c_list) - n, "%s0x%02X", n ? "," : "", a);
+    }
+  }
+  if (n == 0) strcpy(test_i2c_list, "none");
+}
+
+static void test_print_boot()
+{
+  Serial.printf("TEST BOOT role=%s id=%d mac=%s hub=%02X:%02X:%02X:%02X:%02X:%02X ch=%d peer=%s imu=%s imu_chip=%s drv=%s i2c=%s\n",
+                STICK_ID == 0 ? "LEFT" : "RIGHT", STICK_ID, WiFi.macAddress().c_str(),
+                HUB_MAC[0], HUB_MAC[1], HUB_MAC[2], HUB_MAC[3], HUB_MAC[4], HUB_MAC[5],
+                (int)WiFi.channel(), test_peer_ok ? "ok" : "fail",
+                test_imu_ok ? "ok" : "missing", imu_chip, test_drv_ok ? "ok" : "missing", test_i2c_list);
+  test_boot_print_ms = millis();
+}
+
+// Counters since boot or the last 'r'
+static void test_reset_counters()
+{
+  dbg_sent = 0; dbg_ok = 0; dbg_fail = 0; dbg_send_err = 0; dbg_i2c_err = 0;
+  dbg_rx_hit = 0; dbg_rx_other = 0; dbg_rx_bad = 0;
+  test_bursts = 0;
+  portENTER_CRITICAL(&test_mux);
+  test_echo_rx = 0;
+  test_rtt_n = 0; test_rtt_min = 0; test_rtt_max = 0; test_rtt_sum = 0;
+  test_hit_rx = 0;
+  portEXIT_CRITICAL(&test_mux);
+}
+
+// USB serial commands ('b' = burst, 'r' = reset counters), burst start, and the
+// send schedule: 10 ms, or BURST_PERIOD_US for BURST_N packets during a burst.
+static void test_send_tick()
+{
+  bool burst = false;
+  while (Serial.available() > 0) {
+    int ch = Serial.read();
+    if (ch == 'b') burst = true;
+    else if (ch == 'r') test_reset_counters();
+  }
+  portENTER_CRITICAL(&test_mux);
+  if (test_burst_req) burst = true;
+  test_burst_req = false;
+  portEXIT_CRITICAL(&test_mux);
+
+  uint32_t now = micros();
+  if (burst && test_burst_left == 0) { // a request during a burst is ignored
+    test_burst_left = BURST_N;
+    test_bursts++;
+    next_send_us = now; // first burst packet now
+  }
+
+  if ((int32_t)(now - next_send_us) < 0) return;
+
+  bool have = true;
+  if (test_imu_ok) {
+    have = read_mpu_raw(&pkt); // on an I2C error skip this send, as in the normal build
+    if (!have) dbg_i2c_err++;
+  } else {
+    synth_sample(&pkt, test_synth_n++);
+  }
+  if (have) {
+    pkt.stick_id = STICK_ID;
+    pkt.seq = tx_seq;
+    pkt.buttons = (digitalRead(BUTTON_PIN) == LOW) ? PROTO_BTN_CAL : 0;
+    pkt.crc = crc8((const uint8_t *)&pkt, sizeof(pkt) - 1, 0);
+
+    uint32_t t = micros();
+    portENTER_CRITICAL(&test_mux);
+    test_send_us[tx_seq] = t ? t : 1; // 0 means unknown
+    portEXIT_CRITICAL(&test_mux);
+    esp_err_t result = esp_now_send(HUB_MAC, (const uint8_t *)&pkt, sizeof(pkt));
+    if (result != ESP_OK) {
+      dbg_send_err++;
+      portENTER_CRITICAL(&test_mux);
+      test_send_us[tx_seq] = 0;
+      portEXIT_CRITICAL(&test_mux);
+    } else {
+      dbg_sent++;
+    }
+    tx_seq++; // +1 per packet, wraps 255 -> 0
+  }
+
+  if (test_burst_left > 0) test_burst_left--;
+  uint32_t period = (test_burst_left > 0) ? BURST_PERIOD_US : SEND_PERIOD_US;
+  next_send_us += period;
+  // more than a whole period behind: resync instead of sending a burst of catch-up packets
+  if ((int32_t)(now - next_send_us) >= 0) next_send_us = now + period;
+}
+
+// Once a second, cumulative (TESTING.md section 3)
+static void test_print_stat()
+{
+  uint32_t echo_rx, rtt_n, rtt_min, rtt_max, hit_rx;
+  uint64_t rtt_sum;
+  portENTER_CRITICAL(&test_mux);
+  echo_rx = test_echo_rx; rtt_n = test_rtt_n; rtt_min = test_rtt_min; rtt_max = test_rtt_max;
+  rtt_sum = test_rtt_sum; hit_rx = test_hit_rx;
+  portEXIT_CRITICAL(&test_mux);
+  uint32_t rtt_avg = rtt_n ? (uint32_t)(rtt_sum / rtt_n) : 0;
+  Serial.printf("STAT stick=%c t_ms=%lu sent=%lu send_ok=%lu send_fail=%lu send_err=%lu echo_rx=%lu "
+                "rtt_us_min=%lu rtt_us_avg=%lu rtt_us_max=%lu hit_rx=%lu bursts=%lu burst=%s imu=%s i2c_err=%lu\n",
+                STICK_ID == 0 ? 'L' : 'R', (unsigned long)millis(), (unsigned long)dbg_sent,
+                (unsigned long)dbg_ok, (unsigned long)dbg_fail, (unsigned long)dbg_send_err,
+                (unsigned long)echo_rx, (unsigned long)rtt_min, (unsigned long)rtt_avg,
+                (unsigned long)rtt_max, (unsigned long)hit_rx, (unsigned long)test_bursts,
+                test_burst_left ? "active" : "idle", test_imu_ok ? "ok" : "synthetic",
+                (unsigned long)dbg_i2c_err);
+}
+#endif
+
 void OnDataSent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
   // DEBUG: count instead of printing every packet (100/s floods the port)
@@ -154,11 +395,45 @@ void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
     dbg_rx_other = dbg_rx_other + 1;
     return;
   }
+#if TEST_MODE
+  // Test commands (drive = 0x80): never written to the motor, so a buzz in progress keeps going
+  if(cmd.drive == PROTO_RTP_OFF && cmd.duration_ms == TEST_ECHO_DURATION) {
+    uint32_t now = micros();
+    portENTER_CRITICAL(&test_mux);
+    test_echo_rx++;
+    uint32_t t = test_send_us[cmd.seq];
+    if(t != 0) {
+      uint32_t rtt = now - t;
+      if(rtt <= TEST_RTT_MAX_US) {
+        if(test_rtt_n == 0 || rtt < test_rtt_min) test_rtt_min = rtt;
+        if(rtt > test_rtt_max) test_rtt_max = rtt;
+        test_rtt_sum += rtt;
+        test_rtt_n++;
+      }
+      test_send_us[cmd.seq] = 0; // one rtt per send
+    }
+    portEXIT_CRITICAL(&test_mux);
+    return;
+  }
+  if(cmd.drive == PROTO_RTP_OFF && cmd.duration_ms == TEST_BURST_DURATION) {
+    portENTER_CRITICAL(&test_mux);
+    test_burst_req = true;
+    portEXIT_CRITICAL(&test_mux);
+    return;
+  }
+#endif
 
   portENTER_CRITICAL(&haptic_mux);
   haptic_req = HAPTIC_PENDING | ((uint32_t)cmd.duration_ms << 8) | cmd.drive;
   portEXIT_CRITICAL(&haptic_mux);
   dbg_rx_hit = dbg_rx_hit + 1;
+#if TEST_MODE
+  if(cmd.drive > PROTO_RTP_OFF) {
+    portENTER_CRITICAL(&test_mux);
+    test_hit_rx++;
+    portEXIT_CRITICAL(&test_mux);
+  }
+#endif
 }
 
 void setup(){
@@ -168,27 +443,54 @@ void setup(){
 
   Wire.begin(SDA, SCL); // XIAO C3: SDA = D4, SCL = D5
   Serial.printf("I2C started SDA=%d SCL=%d\n", SDA, SCL);
+#if TEST_MODE
+  test_i2c_scan();
+  Serial.printf("[stick] TEST: I2C bus scan: %s\n", test_i2c_list);
+#endif
   //Button Pin is D2
   pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.printf("\n[stick] STICK_ID=%d, button pin GPIO%d\n", STICK_ID, BUTTON_PIN);
-  // FastIMU: checks WHO_AM_I, resets the chip, then we set the exact config the STM32 is tuned for.
-  // Same register settings as before (Adafruit lib): +-16 g, +-2000 dps, DLPF_CFG 2 (94/98 Hz), 1 kHz sample rate.
-  int imu_err;
-  while ((imu_err = imu.init(imu_cal, MPU_ADDR)) != 0) {
-    Serial.printf("Could not find a valid MPU6050 sensor (FastIMU init error %d), check wiring!\n", imu_err);
+  // FastIMU checks WHO_AM_I (0x70), resets and wakes the MPU6500, then imu_configure()
+  // sets the exact config the STM32 is tuned for and reads it back.
+  int imu_err = -1, imu_who = -1;
+#if TEST_MODE
+  // Test build: a few tries, then carry on with synthetic samples instead of blocking
+  for (int i = 0; i < TEST_IMU_TRIES && !test_imu_ok; i++) {
+    imu_err = imu_init(&imu_who);
+    if (imu_err == 0) {
+      test_imu_ok = true;
+    } else {
+      Serial.printf("Could not find the MPU6500 (WHO_AM_I=%s, want 0x70 MPU6500, "
+                    "init error %d), try %d of %d\n", who_str(imu_who).c_str(), imu_err, i + 1, TEST_IMU_TRIES);
+      delay(200);
+    }
+  }
+  if (test_imu_ok) {
+#else
+  while ((imu_err = imu_init(&imu_who)) != 0) {
+    Serial.printf("Could not find the MPU6500 (WHO_AM_I=%s, want 0x70 MPU6500, "
+                  "init error %d), check wiring!\n", who_str(imu_who).c_str(), imu_err);
     delay(1000);
   }
-  Serial.println("MPU6050 found");
-  if (imu.setAccelRange(16) != 0 || imu.setGyroRange(2000) != 0 ||
-      imu.setGyroODR(1000) != 1000 || imu.setGyroLPF(98) != 98) {
-    Serial.println("[stick] WARNING: MPU6050 config not applied as expected");
+#endif
+  Serial.printf("%s found (WHO_AM_I=0x%02X)\n", imu_chip, imu_who & 0xFF);
+  if (!imu_configure()) {
+    Serial.println("[stick] WARNING: IMU config not applied as expected");
   }
-  Serial.println("[stick] MPU6050 OK");
+  Serial.printf("[stick] %s OK\n", imu_chip);
+#if TEST_MODE
+  } else {
+    Serial.println("[stick] TEST: IMU missing, sending synthetic samples (imu=synthetic)");
+  }
+#endif
 
   // Haptic driver at 0x5A, same I2C bus as the IMU
   if(!drv.begin(&Wire)) {
     Serial.println("Could not find DRV2605L");
   } else {
+#if TEST_MODE
+    test_drv_ok = true;
+#endif
     Serial.println("[stick] DRV2605L OK");
   }
   // Unsigned RTP in ERM open loop: 0x00 = full reverse, 0x80 = off, 0xFF = full forward
@@ -208,6 +510,9 @@ void setup(){
   // Init ESP-NOW
   if (esp_now_init() != ESP_OK) {
     Serial.println("Error initializing ESP-NOW");
+#if TEST_MODE
+    test_print_boot(); // peer=fail
+#endif
     return;
   }
 
@@ -218,8 +523,14 @@ void setup(){
   peerInfo.encrypt = false;
   if (esp_now_add_peer(&peerInfo) != ESP_OK){
     Serial.println("Failed to add peer");
+#if TEST_MODE
+    test_print_boot(); // peer=fail
+#endif
     return;
   }
+#if TEST_MODE
+  test_peer_ok = true;
+#endif
 
   // Send results are counted; received haptic packets go to loop()
   esp_now_register_send_cb(OnDataSent);
@@ -227,6 +538,9 @@ void setup(){
 
   next_send_us = micros();
   Serial.println("[stick] ESP-NOW ready, stats print once a second");
+#if TEST_MODE
+  test_print_boot();
+#endif
 }
 
 
@@ -254,6 +568,18 @@ void loop()
     buzzing = false;
   }
 
+#if TEST_MODE
+  // Same send path plus seq send times, bursts and synthetic samples (test_send_tick)
+  test_send_tick();
+  if (!test_boot_reprinted && millis() - test_boot_print_ms >= TEST_BOOT_REPRINT_MS) {
+    test_boot_reprinted = true;
+    test_print_boot();
+  }
+  if (millis() - dbg_last_print >= 1000) {
+    dbg_last_print = millis();
+    test_print_stat();
+  }
+#else
   // Fixed 10 ms send schedule
   uint32_t now = micros();
   if((int32_t)(now - next_send_us) >= 0) {
@@ -299,6 +625,7 @@ void loop()
                   pkt.ax, pkt.ay, pkt.az, pkt.gx, pkt.gy, pkt.gz, pkt.buttons & PROTO_BTN_CAL);
     dbg_sent = 0; dbg_ok = 0; dbg_fail = 0; dbg_send_err = 0; dbg_i2c_err = 0;
   }
+#endif
 
   delay(1); // let lower-priority tasks run; the 10 ms schedule above sets the send rate
 }
