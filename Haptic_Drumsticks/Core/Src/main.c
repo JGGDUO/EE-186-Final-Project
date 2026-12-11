@@ -1095,6 +1095,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
  * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
  * ========================================================================== */
 #define AUDIO_FS        16000.0f
+#define KICK_GAIN       0.6f   // new_kick sample peaks ~26k vs ~16k for the others; brings it in line
 typedef struct {
   const int16_t *data;
   uint32_t len;
@@ -1127,7 +1128,7 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   kt_sound.depth = depth;
   kt_sound.Ep = 1.0f;
   kt_sound.decay = e_decay;
-  kt_sound.gain = impact_speed;
+  kt_sound.gain = impact_speed * ((drum == &drum_kick) ? KICK_GAIN : 1.0f);
   kt_sound.active = (drum->len > 1);
   __enable_irq();
 }
