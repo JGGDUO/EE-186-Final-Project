@@ -136,11 +136,13 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define GYRO_LSB_PER_DPS 16.4f // +-2000 dps full scale
 #define PRINT_EVERY 15         // print every Nth fused sample per stick
 #define MAX_DT_S 0.1f          // clamp dt so a stall cannot cause a huge jump
+#define YAW_RECENTER_TAU_S 20.0f  // slow pull of yaw back to center, seconds (bigger = slower)
 
 // Air-hit detection (tune by printing tip speed while playing)
-#define HIT_MIN_V      1.0f
-#define HIT_DROP       1.0f   
-#define HIT_LOCKOUT_MS 40
+#define HIT_MIN_V      0.75f
+#define HIT_DROP       0.87f   
+#define HIT_LOCKOUT_LEFT_MS  110   // id 0: min time between two hits of the left stick
+#define HIT_LOCKOUT_RIGHT_MS 110   // id 1: min time between two hits of the right stick
 #define HIT_SAMPLE_DT  0.010f
 /* USER CODE END PD */
 
@@ -1406,11 +1408,11 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
 
 // These are arbitrary constants
 #define VMIN 0.25f // may need to calibrate these 
-#define VMAX 4.5f // may need to calibrate this 
+#define VMAX 2.5f // may need to calibrate this 
 #define EPSILON 1e-6f
 #define JMIN 350.0f // may need to calibrate this
 #define JMAX 6500.0f // may need to calibrate this
-const float distance = 0.3f;   // wrist (pivot) to tip, m: measure your stick
+const float distance = 0.5f;   // wrist (pivot) to tip, m: measure your stick
 
 static void sythesis_generator(const drum_t *drum, const vec3_t *w_impact, const vec3_t *j_impact, const stick_state *s) {
 
@@ -1454,14 +1456,22 @@ static void detect_and_play_hit(const vec3_t *w, stick_state *s, uint32_t now, d
 
   int k = (s->v_hist[0] > s->v_hist[1]) ? 0 : 1;
   float v_before = s->v_hist[k];
+  float drop = v_before - speed;
+
+  float uy = 2.0f * (s->att.q0 * s->att.q1 + s->att.q2 * s->att.q3);
+  float uz = s->att.q0 * s->att.q0 - s->att.q1 * s->att.q1 - s->att.q2 * s->att.q2 + s->att.q3 * s->att.q3;
+  float v_vert = distance * (uy * s->w_hist[k].z - uz * s->w_hist[k].y);
+
+  // Lockout is per stick (each stick has its own last_hit_tick), so left and right
+  // can still hit at the same time; only a repeat from the SAME stick is blocked.
+  uint32_t lockout = (s->update.id == 0) ? HIT_LOCKOUT_LEFT_MS : HIT_LOCKOUT_RIGHT_MS;
 
   if (v_before > HIT_MIN_V &&
-      v_before - speed > HIT_DROP &&
-      s->w_hist[k].z >= 0.0f &&
-      w->z < s->w_hist[k].z &&
-      (now - s->last_hit_tick) > HIT_LOCKOUT_MS)
+      drop > HIT_DROP &&
+      v_vert < -0.5f * v_before &&
+      (now - s->last_hit_tick) > lockout)
   {
-    vec3_t j_stop = { 0.0f, 0.0f, (v_before - speed) / (2.0f * HIT_SAMPLE_DT) };
+    vec3_t j_stop = { 0.0f, 0.0f, drop / (2.0f * HIT_SAMPLE_DT) };
     sythesis_generator(drum, &s->w_hist[k], &j_stop, s);
     s->last_hit_tick = now;
   }
@@ -1642,7 +1652,7 @@ void comp_trans(void *argument)
           s->bias_times = 100;
           char line[129];
           int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
-          HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+          // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
         }
         s->max_gx = -32768;
         s->max_gy = -32768;
@@ -1704,11 +1714,6 @@ void comp_trans(void *argument)
         s->print_div = 0;
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
-        char line[129];
-        int len = snprintf(line, sizeof(line), "id=%d bias=(%d,%d,%d) pitch = %d roll = %d yaw = %d)\r\n",
-                           s->update.id, (int)(s->update.g_x * 10), (int)(s->update.g_y * 10), (int)(s->update.g_z * 10),
-                           (int)(s->update.pitch * 10), (int)(s->update.roll * 10), (int)(s->update.yaw * 10));
-        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
         s->calib = false;
       }
 
@@ -1730,7 +1735,6 @@ void comp_trans(void *argument)
 
         drum_t *drum_to_play = NULL;
 
-        s->print_div = 0;
         float rel_roll = s->att.roll - s->att.roll0;
         float rel_pitch = s->att.pitch - s->att.pitch0;
 
@@ -1739,7 +1743,13 @@ void comp_trans(void *argument)
         float diff_yaw = s->att.yaw - s->update.yaw;
         if (diff_yaw >  180.0f) diff_yaw -= 360.0f;
         if (diff_yaw < -180.0f) diff_yaw += 360.0f;
-  
+
+        // Slow pull to center: move the stored center a little toward the live heading each
+        s->update.yaw += (dt / YAW_RECENTER_TAU_S) * diff_yaw;
+        if (s->update.yaw >  180.0f) s->update.yaw -= 360.0f;
+        if (s->update.yaw < -180.0f) s->update.yaw += 360.0f;
+        diff_yaw -= (dt / YAW_RECENTER_TAU_S) * diff_yaw;
+
 
         if (s->update.id == 0) {
           if (abs(diff_yaw * 10.0f) < 250) {
@@ -1755,23 +1765,9 @@ void comp_trans(void *argument)
             drum_to_play = &drum_crash;
           }
         }
-
+        
+        // Runs every sample; repeats are blocked per stick inside detect_and_play_hit
         detect_and_play_hit(&w, s, now, drum_to_play);
-      
-        // if (++s->print_div >= PRINT_EVERY)
-        // {
-      
-
-
-        //   // // Rate-limited print (~6 Hz per stick). Tenths of a degree (no %f in nano printf).
-        //   // //   difference = heading vs the CAL pose
-        //   // //   yaw_rate   = bias-corrected z rate; at rest this is the leftover bias = the drift rate
-        //   // char line[96];
-        //   // int len = snprintf(line, sizeof(line), "id=%d roll=%ld pitch=%ld difference=%ld yaw_rate=%ld\r\n",
-        //   //                    s->update.id, (long)(rel_roll * 10.0f), (long)(rel_pitch * 10.0f),
-        //   //                    (long)(diff_yaw * 10.0f), (long)(s->att.yawRate * 10.0f));
-        //   // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-        // }
       }
     }
   }
