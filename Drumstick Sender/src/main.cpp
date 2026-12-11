@@ -131,8 +131,9 @@ void setup(){
     Serial.println("[stick] DRV2605L OK");
   }
   Serial.printf("[stick] pwr_mgmt_1=0x%02X after DRV setup\n", dbg_mpu_pwr());
-  // 0 to 255 means off to full
+  // Unsigned RTP in ERM open loop: 0x00 = full reverse, 0x80 = off, 0xFF = full forward
   drv.writeRegister8(DRV2605_REG_CONTROL3, drv.readRegister8(DRV2605_REG_CONTROL3) | 0x08);
+  drv.setRealtimeValue(0x80); // load "off" before entering real-time mode
   drv.setMode(DRV2605_MODE_REALTIME);
 
   WiFi.mode(WIFI_STA);
@@ -172,13 +173,14 @@ void loop()
   if(hit_flag) {
     hit_flag = false;
     Serial.printf("hit k=%d\n", hit_strength);
-    drv.setRealtimeValue(hit_strength);
+    // map strength 0-255 onto 0x80 (off) to 0xFF (full forward)
+    drv.setRealtimeValue(0x80 + (hit_strength >> 1));
     buzzing = true;
     buzz_start = millis();
   }
   // Stop the buzz after 50 ms
   if(buzzing && millis() - buzz_start >= 50) {
-    drv.setRealtimeValue(0);
+    drv.setRealtimeValue(0x80); // 0x80 = no drive
     buzzing = false;
   }
 
