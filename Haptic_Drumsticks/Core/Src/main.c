@@ -32,11 +32,14 @@
 #include "stm32l4xx_hal_uart.h"
 #include <stdlib.h>
 #include <string.h>
+#include "FreeRTOS.h"   // taskENTER_CRITICAL / taskEXIT_CRITICAL for the haptic TX FIFO
+#include "task.h"
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+/* HOSTTEST:BEGIN types */
 // Generic Struct to keep track of 3 dimensions (declared first: stick_state uses it)
 typedef struct {
   float x;
@@ -50,6 +53,27 @@ typedef struct
   uint8_t calib_int;
   int16_t ax, ay, az, gx, gy, gz;
 } imu_msg_t;
+
+// Wire packets. Must match PROTOCOL.md v2 (little-endian, packed, own CRC in the last byte).
+typedef struct __attribute__((packed)) {
+  uint8_t stick_id;          // 0 = left, 1 = right
+  uint8_t seq;               // +1 per packet from this stick, wraps 255 -> 0
+  uint8_t buttons;           // bit0 = CAL button held (1 = pressed)
+  int16_t ax, ay, az;        // raw MPU6050 counts, +-16 g range (2048 LSB/g)
+  int16_t gx, gy, gz;        // raw MPU6050 counts, +-2000 dps range (16.4 LSB/dps)
+  uint8_t crc;               // crc8 of bytes 0..14
+} imu_pkt_t;
+_Static_assert(sizeof(imu_pkt_t) == 16, "imu_pkt_t must be 16 bytes (PROTOCOL.md v2)");
+
+typedef struct __attribute__((packed)) {
+  uint8_t stick_id;          // which stick should buzz
+  uint8_t drive;             // DRV2605L RTP byte, chosen by the STM32 (0x80 = off,
+                             // 0xFF = full forward; never below 0x80)
+  uint8_t duration_ms;       // buzz length; the stick writes PROTO_RTP_OFF after this
+  uint8_t seq;               // +1 per haptic packet from the STM32, wraps
+  uint8_t crc;               // crc8 of bytes 0..3
+} haptic_pkt_t;
+_Static_assert(sizeof(haptic_pkt_t) == 5, "haptic_pkt_t must be 5 bytes (PROTOCOL.md v2)");
 // g_x, g_y, g_z are bias values that make sure to get rid of any noise from imu gyro
 typedef struct
 {
@@ -115,10 +139,12 @@ typedef struct {
 } drum_t; // len in samples
 
 drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
+/* HOSTTEST:END types */
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+/* HOSTTEST:BEGIN defines */
 #define ADC_CONVERSIONS 1   // must match hadc1.Init.NbrOfConversion (checked at startup)
 #define ADC_FULL_SCALE  4095.0f
 // Complementary filter settings from the drone code
@@ -140,10 +166,40 @@ drum_t drum_kick, drum_snare, drum_closed_hat, drum_mid_tom, drum_crash;
 #define SWING_DPS       80.0f // rate that counts as a downstroke
 #define BRAKE_FRACTION  0.70f  // braking once rate <= 70% of the fastest rate
 #define LIFT_DPS        -20.0f // stick coming back up, ready for the next stroke
+#define HIT_MIN_G       1.10f  // minimum |a| (g) during the stop for it to count as a hit
 #define BRAKE_WINDOW_MS 100U   // a stop must reach 1.10 g within this, or no hit
 #define HIT_LOCKOUT_MS  120U   // minimum time between hits
 #define MS_TO_TICKS(ms) ((uint32_t)(ms) * osKernelGetTickFreq() / 1000U)
 #define BOTH_HIT_WINDOW_MS 60U  // both sticks hitting the inner zone within this = kick
+
+// Wire protocol. Must match PROTOCOL.md v2.
+#define PROTO_STICK_LEFT   0
+#define PROTO_STICK_RIGHT  1
+#define PROTO_BTN_CAL      0x01
+#define PROTO_RTP_OFF      0x80  // DRV2605L unsigned open-loop RTP: 0x80 = no drive
+#define HAPTIC_HIT_MS      50U   // buzz length sent with every hit (duration_ms)
+// drive = 0x80 + k/2 for hit strength k 0..255 -> 0x80..0xFF, never below 0x80
+#define HAPTIC_DRIVE(k)    ((uint8_t)(PROTO_RTP_OFF + ((uint8_t)(k) >> 1)))
+// UART frame: AA 55 type len payload[len] crc8(type, len, payload)
+#define PROTO_SOF0         0xAA
+#define PROTO_SOF1         0x55
+#define PROTO_TYPE_IMU     0x01  // hub -> STM32, len 16
+#define PROTO_TYPE_HAPTIC  0x02  // STM32 -> hub, len 5
+#define PROTO_FRAME_OVERHEAD 5   // AA 55 type len ... crc
+#define PROTO_HAPTIC_FRAME_LEN (PROTO_FRAME_OVERHEAD + sizeof(haptic_pkt_t)) // 10
+
+#define IMU_QUEUE_LEN   32U    // imuQueue depth (both sticks at 100 Hz = 200 msgs/s)
+#define HAPTIC_TXQ_LEN  4U     // haptic frames waiting while USART2 TX is busy
+
+// On-target diagnostics (TESTING.md section 5). 1 = print one cumulative "STAT stm ..." line
+// per second on LPUART1 (115200, ST-LINK VCP) and count per-stick RX, hits and drum plays.
+// 0 = normal firmware, no extra counters, nothing printed.
+#ifndef DIAG_STATS
+#define DIAG_STATS 0
+#endif
+#define DIAG_STAT_LINE_MAX       512U  // STAT line buffer (a line with every counter at 2^32-1 fits)
+#define DIAG_STAT_TX_TIMEOUT_MS  100U  // whole-line LPUART1 timeout (512 chars at 115200 = 45 ms)
+/* HOSTTEST:END defines */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -183,16 +239,40 @@ const osThreadAttr_t compute_trans_attributes = {
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
 /* USER CODE BEGIN PV */
+/* HOSTTEST:BEGIN vars */
 static uint8_t rx_dma[128];
 static uint16_t rx_last;
 static osMessageQueueId_t imuQueue;
-static volatile uint32_t rx_bytes, rx_good, rx_bad;   // debug counters
+// USART2 RX debug counters (cumulative since boot, written only in the RX ISR or with it masked)
+static volatile uint32_t rx_bytes;           // bytes fed to the parser
+static volatile uint32_t rx_good;            // IMU frames that passed every check
+static volatile uint32_t rx_crc_err;         // frame CRC (type+len+payload) failed
+static volatile uint32_t rx_inner_crc_err;   // frame CRC ok, imu_pkt_t CRC (bytes 0..14) failed
+static volatile uint32_t rx_bad_type;        // type/len pair other than IMU/16
+static volatile uint32_t rx_bad_id;          // stick_id not 0 or 1
+static volatile uint32_t rx_q_drop;          // imuQueue full, sample lost
+static volatile uint32_t rx_seq_gap[2];      // per stick: number of seq gaps seen
+static volatile uint32_t rx_seq_missing[2];  // per stick: total packets missing in those gaps
+static volatile uint32_t rx_restarts;        // RX DMA (re)starts after a UART error
+// USART2 TX (haptic) debug counters
+static volatile uint32_t haptic_tx_sent;     // frames handed to HAL_UART_Transmit_IT
+static volatile uint32_t haptic_tx_drop;     // frames dropped (FIFO full or HAL refused)
 
 // ADC: DMA writes the latest conversion(s) here continuously
 static volatile uint16_t ADC_buf[ADC_CONVERSIONS];
 static float volume = 1.0f;                // 0.0 - 1.0, scales audio output
 static volatile uint8_t press_flag[2] = {0, 0};
 static imu_msg_t rx_latest;
+#if DIAG_STATS
+// Diagnostics only (DIAG_STATS=1). Index 0 = left stick (PROTO_STICK_LEFT), 1 = right.
+static volatile uint32_t diag_rx[2];         // good IMU frames per stick (RX ISR)
+static volatile uint32_t diag_hits[2];       // hits detected per stick (comp_trans)
+// play() calls that started a voice, per drum (comp_trans). play_kick includes the
+// both-sticks kick, which is also counted in diag_play_double.
+static volatile uint32_t diag_play_kick, diag_play_snare, diag_play_hat, diag_play_tom, diag_play_crash;
+static volatile uint32_t diag_play_double;   // both sticks hit the inner zone together -> kick
+#endif
+/* HOSTTEST:END vars */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -216,6 +296,33 @@ void comp_trans(void *argument);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* HOSTTEST:BEGIN proto */
+// CRC-8/SMBUS: poly 0x07, init 0x00, no reflection, no final XOR. Must match PROTOCOL.md v2.
+// Check value: crc8("123456789", 9, 0) == 0xF4. Call with c = 0 (or a running CRC to continue).
+static uint8_t crc8(const uint8_t *p, size_t n, uint8_t c)
+{
+  while (n--) {
+    c ^= *p++;
+    for (int i = 0; i < 8; i++)
+      c = (c & 0x80) ? (uint8_t)((c << 1) ^ 0x07) : (uint8_t)(c << 1);
+  }
+  return c;
+}
+
+// Wrap `len` payload bytes in a UART frame: AA 55 type len payload crc8(type..payload).
+// `out` must hold len + PROTO_FRAME_OVERHEAD bytes. Returns the frame length.
+static uint16_t proto_frame(uint8_t *out, uint8_t type, const void *payload, uint8_t len)
+{
+  out[0] = PROTO_SOF0;
+  out[1] = PROTO_SOF1;
+  out[2] = type;
+  out[3] = len;
+  memcpy(&out[4], payload, len);
+  out[4 + len] = crc8(&out[2], (size_t)len + 2U, 0);
+  return (uint16_t)(len + PROTO_FRAME_OVERHEAD);
+}
+/* HOSTTEST:END proto */
+
 // Compute roll & pitch (degrees) from the gravity vector.
 static void readAccelAngles(attitude_t *att, float ax_in, float ay_in, float az_in, float *rollAcc, float *pitchAcc)
 {
@@ -319,6 +426,9 @@ int main(void)
   {
     Error_Handler();
   }
+  // dbg("\r\n=== Haptic Drumsticks receiver boot ===\r\n");
+  // dbg("ESP link: USART2 @ %lu baud, debug: LPUART1 @ %lu baud\r\n",
+  //     huart2.Init.BaudRate, hlpuart1.Init.BaudRate);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -326,6 +436,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
+  // dbgMutex = osMutexNew(NULL);   // goes with the dbg() prints, which are commented out (dbgMutex is not declared)
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -338,7 +449,7 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
-  imuQueue = osMessageQueueNew(8, sizeof(imu_msg_t), NULL);
+  imuQueue = osMessageQueueNew(IMU_QUEUE_LEN, sizeof(imu_msg_t), NULL);
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -987,110 +1098,263 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-static HAL_StatusTypeDef packer_helper(uint8_t stick_id, uint8_t strength){
-  //data package with info about the strength of the stick as well as from whcih stick it was
-  uint8_t strength_pkg[5] = {0xAA, 0xFF, stick_id, strength, stick_id + strength};
-  int val = HAL_UART_Transmit(&huart2, strength_pkg, sizeof(strength_pkg), 10);
-  return val;
+/* HOSTTEST:BEGIN haptic */
+/* --------------------------------------------------------------------------
+ * Haptic TX to the hub (non-blocking). Frame: AA 55 02 05 <haptic_pkt_t> crc.
+ * Frames wait in a small FIFO; HAL_UART_Transmit_IT sends one at a time from
+ * haptic_tx_buf and HAL_UART_TxCpltCallback starts the next. The FIFO is touched
+ * by the task only inside taskENTER_CRITICAL (masks USART2_IRQn, priority 5) and
+ * otherwise only from USART2/DMA ISRs at priority 5, so the two never overlap.
+ * -------------------------------------------------------------------------- */
+static uint8_t haptic_txq[HAPTIC_TXQ_LEN][PROTO_HAPTIC_FRAME_LEN];
+static volatile uint8_t haptic_txq_head;   // oldest queued frame
+static volatile uint8_t haptic_txq_count;  // frames queued
+static uint8_t haptic_tx_buf[PROTO_HAPTIC_FRAME_LEN]; // frame HAL is sending right now
+
+// Start the next queued frame if USART2 TX is idle. Call only from a USART2-priority
+// ISR or with interrupts masked by taskENTER_CRITICAL.
+static void haptic_tx_kick(void)
+{
+  if (haptic_txq_count == 0U || huart2.gState != HAL_UART_STATE_READY)
+    return;
+  memcpy(haptic_tx_buf, haptic_txq[haptic_txq_head], PROTO_HAPTIC_FRAME_LEN);
+  haptic_txq_head = (uint8_t)((haptic_txq_head + 1U) % HAPTIC_TXQ_LEN);
+  haptic_txq_count--;
+  if (HAL_UART_Transmit_IT(&huart2, haptic_tx_buf, PROTO_HAPTIC_FRAME_LEN) == HAL_OK)
+    haptic_tx_sent++;
+  else
+    haptic_tx_drop++;
 }
 
+// Send a hit buzz to `stick_id` for hit strength k (task context only; never blocks).
+// The STM32 picks the motor drive and length; the stick only plays them back.
+static void haptic_send(uint8_t stick_id, uint8_t k)
+{
+  static uint8_t haptic_seq = 0;
+  haptic_pkt_t pkt;
+  uint8_t frame[PROTO_HAPTIC_FRAME_LEN];
+
+  pkt.stick_id = stick_id;
+  pkt.drive = HAPTIC_DRIVE(k);          // 0x80 + k/2
+  pkt.duration_ms = HAPTIC_HIT_MS;
+  pkt.seq = haptic_seq++;
+  pkt.crc = crc8((const uint8_t *)&pkt, sizeof(pkt) - 1U, 0);
+  (void)proto_frame(frame, PROTO_TYPE_HAPTIC, &pkt, (uint8_t)sizeof(pkt));
+
+  taskENTER_CRITICAL();
+  if (haptic_txq_count >= HAPTIC_TXQ_LEN)
+  {
+    haptic_tx_drop++;
+  }
+  else
+  {
+    uint8_t slot = (uint8_t)((haptic_txq_head + haptic_txq_count) % HAPTIC_TXQ_LEN);
+    memcpy(haptic_txq[slot], frame, PROTO_HAPTIC_FRAME_LEN);
+    haptic_txq_count++;
+    haptic_tx_kick();
+  }
+  taskEXIT_CRITICAL();
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance != USART2)
+    return;
+  haptic_tx_kick(); // gState is already READY here, so the next frame can start
+}
+/* HOSTTEST:END haptic */
+
+/* HOSTTEST:BEGIN strength */
 static uint8_t strength_calc(int16_t acc_x, int16_t acc_y, int16_t acc_z){
   float square_x = powf((acc_x/2048.0f), 2.0f);
   float square_y = powf((acc_y/2048.0f), 2.0f);
   float square_z = powf((acc_z - 200)/2130.0f, 2.0f);
   float value = sqrtf(square_y + square_z + square_x);
   float strength = 0.0f;
-  if (value < 1.05f){
+  // Below HIT_MIN_G is not a hit (strength 0, no buzz); a stop at HIT_MIN_G gives the smallest buzz (64)
+  if (value < HIT_MIN_G){
     return strength;
   }
-  strength = 64.0f + 68.1f * (value - 1.15f);
+  strength = 64.0f + 68.1f * (value - HIT_MIN_G);
   if (strength > 255.0f){
     return 255;
   } 
   //helps us round up for the strength value
   return (strength + 0.5);
 }
+/* HOSTTEST:END strength */
 
+/* HOSTTEST:BEGIN parser */
+/* --------------------------------------------------------------------------
+ * USART2 RX parser (PROTOCOL.md v2 section 3). Runs in the RX ISR, one byte at a time.
+ * States: SYNC0 (want AA) -> SYNC1 (want 55; AA keeps waiting) -> TYPE (must be 0x01)
+ *         -> LEN (must be 16) -> PAYLOAD (16 bytes) -> CRC (crc8 of type+len+payload).
+ * -------------------------------------------------------------------------- */
+enum { RX_SYNC0 = 0, RX_SYNC1, RX_TYPE, RX_LEN, RX_PAYLOAD, RX_CRC };
+static uint8_t rx_state = RX_SYNC0;   // reset by rx_restart() after a UART error
+
+// A frame with a good frame CRC: check the inner packet, then hand it to comp_trans.
+static void imu_frame_ok(const uint8_t *p)
+{
+  static uint8_t prev_btn[2] = {0, 0};  // previous CAL button state, for the press edge
+  static uint8_t last_seq[2];
+  static uint8_t seen[2] = {0, 0};
+  imu_pkt_t pkt;
+
+  if (crc8(p, sizeof(imu_pkt_t) - 1U, 0) != p[sizeof(imu_pkt_t) - 1U])
+  {
+    rx_inner_crc_err++;
+    return;
+  }
+  memcpy(&pkt, p, sizeof(pkt));
+  if (pkt.stick_id > PROTO_STICK_RIGHT)
+  {
+    rx_bad_id++;
+    return;
+  }
+  uint8_t id = pkt.stick_id;
+
+  // Sequence gaps per stick (debug only; the first packet from each stick is skipped)
+  if (seen[id])
+  {
+    uint8_t missing = (uint8_t)(pkt.seq - last_seq[id] - 1U);
+    if (missing != 0U)
+    {
+      rx_seq_gap[id]++;
+      rx_seq_missing[id] += missing;
+    }
+  }
+  seen[id] = 1;
+  last_seq[id] = pkt.seq;
+
+  imu_msg_t m = {0};
+  m.id = (char)id;
+  m.calib_int = (uint8_t)(pkt.buttons & PROTO_BTN_CAL);
+  m.ax = pkt.ax;
+  m.ay = pkt.ay;
+  m.az = pkt.az;
+  m.gx = pkt.gx;
+  m.gy = pkt.gy;
+  m.gz = pkt.gz;
+
+  if (osMessageQueuePut(imuQueue, &m, 0, 0) != osOK)  // timeout 0: ISR-safe
+  {
+    rx_q_drop++;
+  }
+  rx_latest = m;
+  if (prev_btn[id] == 0 && m.calib_int == 1)
+  {
+    press_flag[id] = 1;
+  }
+  prev_btn[id] = m.calib_int;
+  rx_good++;
+#if DIAG_STATS
+  diag_rx[id]++;
+#endif
+}
 
 static void parse_byte(uint8_t byte)
 {
-  // This is to know our previous button state
-  static uint8_t prev_state[2] = {0, 0};
-  static uint8_t state, n, sum, buf[sizeof(imu_msg_t)];
-  switch (state)
+  static uint8_t n, crc, buf[sizeof(imu_pkt_t)];
+  switch (rx_state)
   {
-  case 0:
-    if (byte == 0xAA)
-      state = 1;
+  case RX_SYNC0:
+    if (byte == PROTO_SOF0)
+      rx_state = RX_SYNC1;
     break;
-  case 1:
-    if (byte == 0xFF)
+  case RX_SYNC1:
+    if (byte == PROTO_SOF1)
+      rx_state = RX_TYPE;
+    else if (byte != PROTO_SOF0)   // AA AA 55: keep waiting for the 55
+      rx_state = RX_SYNC0;
+    break;
+  case RX_TYPE:
+    if (byte == PROTO_TYPE_IMU)    // only IMU frames travel hub -> STM32
     {
-      state = 2;
-      n = 0;
-      sum = 0;
-    }
-    else if (byte != 0xAA)
-      state = 0;
-    break;
-  case 2:
-    buf[n++] = byte;
-    sum += byte;
-    if (n == sizeof(buf))
-      state = 3;
-    break;
-  case 3:
-    if (byte == sum)
-    {
-      if (buf[0] == 1 || buf[0] == 0)
-      {
-        osMessageQueuePut(imuQueue, buf, 0, 0);
-        rx_latest = *(imu_msg_t *)buf;
-        if (prev_state[rx_latest.id] == 0 && rx_latest.calib_int == 1)
-        {
-          press_flag[rx_latest.id] = 1;
-        }
-        prev_state[rx_latest.id] = rx_latest.calib_int;
-        rx_good++;
-      }
-      else
-      {
-        // adds packets w/ bad id to counter
-        rx_bad++;
-      }
+      crc = crc8(&byte, 1, 0);
+      rx_state = RX_LEN;
     }
     else
     {
-      rx_bad++;
+      rx_bad_type++;
+      rx_state = RX_SYNC0;
     }
-    state = 0;
+    break;
+  case RX_LEN:
+    if (byte == sizeof(imu_pkt_t))
+    {
+      crc = crc8(&byte, 1, crc);
+      n = 0;
+      rx_state = RX_PAYLOAD;
+    }
+    else
+    {
+      rx_bad_type++;
+      rx_state = RX_SYNC0;
+    }
+    break;
+  case RX_PAYLOAD:
+    buf[n++] = byte;
+    crc = crc8(&byte, 1, crc);
+    if (n == sizeof(buf))
+      rx_state = RX_CRC;
+    break;
+  case RX_CRC:
+    rx_state = RX_SYNC0;
+    if (byte == crc)
+      imu_frame_ok(buf);
+    else
+      rx_crc_err++;
+    break;
+  default:
+    rx_state = RX_SYNC0;
     break;
   }
 }
 
-// DMA half full, full, or idle.
+// DMA half full, full, or idle. In circular mode Size is the DMA write position
+// (1..128): new bytes are rx_dma[rx_last .. Size-1]. Size == 128 means the DMA just
+// wrote the last byte and wrapped, so walk to the end and leave rx_last at 0. HAL can
+// also report Size == 128 for an idle line right at the wrap point after the TC event
+// already handled it; then rx_last is already 0 == 128 % 128 and nothing is re-parsed.
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
   if (huart->Instance != USART2)
     return;
-  while (rx_last != Size % sizeof(rx_dma))
+  uint16_t end = (Size >= sizeof(rx_dma)) ? 0U : Size;
+  while (rx_last != end)
   {
     parse_byte(rx_dma[rx_last]);
     rx_bytes++;
-    rx_last = (rx_last + 1) % sizeof(rx_dma);
+    rx_last = (uint16_t)((rx_last + 1U) % sizeof(rx_dma));
   }
 }
 
-// restart reception after error
+// (Re)start circular RX from the top of rx_dma with a fresh parser.
+// Call only when huart2.RxState == READY, from an ISR at USART2 priority or with
+// interrupts masked by taskENTER_CRITICAL.
+static void rx_restart(void)
+{
+  rx_last = 0;
+  rx_state = RX_SYNC0;
+  if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) == HAL_OK)
+    rx_restarts++;
+}
+
+// UART error. HAL ends the RX transfer (RxState -> READY) only for RX-side errors
+// (overrun, framing, noise, parity, RX DMA error). TX has its own gState, so:
+// restart RX only if it was torn down, and nudge the haptic FIFO only if TX is idle.
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance != USART2)
     return;
-  rx_last = 0;
-  HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma));
+  if (huart->RxState == HAL_UART_STATE_READY)
+    rx_restart();
+  haptic_tx_kick();
 }
+/* HOSTTEST:END parser */
 
-
+/* HOSTTEST:BEGIN audio */
 /* ==========================================================================
  * SOUND PROCESSING: drum samples -> SAI1 (I2S) via DMA
  * ========================================================================== */
@@ -1106,22 +1370,29 @@ typedef struct {
   uint8_t active;
 } kt_sound_t;
 
-static volatile kt_sound_t kt_sound;
+// One voice per drum (0 = kick, 1 = mid tom) so the left stick's kick and the right
+// stick's mid tom can ring at the same time instead of cutting each other off.
+static volatile kt_sound_t kt_sound[2];
 
 static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_angle) {
   float f_base, df_max, tau;
+  float gain_mult;
 
   if (drum == &drum_kick) {
     f_base = 77.0f;
     df_max = 25.8f;
     tau = 0.035f;
+    gain_mult = 2.0f;
   } else {
     f_base = 97.0f; df_max = 36.3f; tau = 0.060f;
+    gain_mult = 1.0f;
   }
   float depth   = (df_max / f_base) * impact_speed * impact_speed * strike_angle;
   float e_decay = expf(-1.0f / (tau * AUDIO_FS));
 
+  volatile kt_sound_t *vc = &kt_sound[(drum == &drum_kick) ? 0 : 1];
   __disable_irq();
+<<<<<<< HEAD
   kt_sound.data = drum->data;
   kt_sound.len = drum->len;
   kt_sound.pos = 0.0f;
@@ -1130,11 +1401,20 @@ static void KICK_AND_TOMS(const drum_t *drum, float impact_speed, float strike_a
   kt_sound.decay = e_decay;
   kt_sound.gain = impact_speed * ((drum == &drum_kick) ? KICK_GAIN : 1.0f);
   kt_sound.active = (drum->len > 1);
+=======
+  vc->data = drum->data;
+  vc->len = drum->len;
+  vc->pos = 0.0f;
+  vc->depth = depth;
+  vc->Ep = 1.0f;
+  vc->decay = e_decay;
+  vc->gain = impact_speed * gain_mult;
+  vc->active = (drum->len > 1);
+>>>>>>> 18e34e6ca3de50a3ce23477e7b6d832a6246cc5d
   __enable_irq();
 }
 
-static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
-  volatile kt_sound_t *vc = &kt_sound;
+static void kt_voice_fill(volatile kt_sound_t *vc, float *mix, uint32_t n) {
   if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
@@ -1153,6 +1433,11 @@ static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
     vc->pos += rate;
     vc->Ep *= vc->decay;
   }
+}
+
+static void KICK_AND_TOMS_fill(float *mix, uint32_t n) {
+  kt_voice_fill(&kt_sound[0], mix, n);
+  kt_voice_fill(&kt_sound[1], mix, n);
 }
 
 
@@ -1232,7 +1517,9 @@ typedef struct {
   uint8_t active;
 } c_sound_t;
 
-static volatile c_sound_t c_sound;
+// One voice per cymbal (0 = closed hi-hat, 1 = crash) so the left stick's hi-hat and
+// the right stick's crash can ring at the same time.
+static volatile c_sound_t c_sound[2];
 
 static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, float jerk) {
   float high_tau, low_tau, high_level, low_level;
@@ -1257,23 +1544,23 @@ static void CYMBAL(const drum_t *drum, float impact_speed, float strike_angle, f
   float high_gain = high_level * impact_speed * (0.3f + 0.7f * jerk);
   float low_gain  = low_level  * impact_speed;
 
+  volatile c_sound_t *vc = &c_sound[(drum == &drum_crash) ? 1 : 0];
   __disable_irq();
-  c_sound.data = drum->data;
-  c_sound.len = drum->len;
-  c_sound.pos = 0;
-  c_sound.gain = impact_speed;
-  c_sound.Ep_high = 1.0f;
-  c_sound.high_decay = high_decay;
-  c_sound.Ep_low = 1.0f;
-  c_sound.low_decay = low_decay;
-  c_sound.high_gain = high_gain;
-  c_sound.low_gain = low_gain;
-  c_sound.active = 1;
+  vc->data = drum->data;
+  vc->len = drum->len;
+  vc->pos = 0;
+  vc->gain = impact_speed;
+  vc->Ep_high = 1.0f;
+  vc->high_decay = high_decay;
+  vc->Ep_low = 1.0f;
+  vc->low_decay = low_decay;
+  vc->high_gain = high_gain;
+  vc->low_gain = low_gain;
+  vc->active = 1;
   __enable_irq();
 }
 
-static void CYMBAL_fill(float *mix, uint32_t n) {
-  volatile c_sound_t *vc = &c_sound;
+static void c_voice_fill(volatile c_sound_t *vc, float *mix, uint32_t n) {
   if (!vc->active) return;
 
   for (uint32_t i = 0; i < n; i++) {
@@ -1298,6 +1585,11 @@ static void CYMBAL_fill(float *mix, uint32_t n) {
   }
 }
 
+static void CYMBAL_fill(float *mix, uint32_t n) {
+  c_voice_fill(&c_sound[0], mix, n);
+  c_voice_fill(&c_sound[1], mix, n);
+}
+
 #define AUDIO_HALF 128
 static int16_t audio_buf[2 * AUDIO_HALF];
 
@@ -1316,6 +1608,14 @@ static void play(const drum_t *drum, float jerk, float strike_a, float impact_v 
     }
     audio_started = 1;
   }
+
+#if DIAG_STATS
+  if (drum == &drum_kick) diag_play_kick++;
+  else if (drum == &drum_snare) diag_play_snare++;
+  else if (drum == &drum_closed_hat) diag_play_hat++;
+  else if (drum == &drum_mid_tom) diag_play_tom++;
+  else if (drum == &drum_crash) diag_play_crash++;
+#endif
 
   if (drum == &drum_kick || drum == &drum_mid_tom) {
     KICK_AND_TOMS(drum, impact_v, strike_a);
@@ -1358,6 +1658,7 @@ void HAL_SAI_TxCpltCallback(SAI_HandleTypeDef *hsai) {
   sai_full_cb++;
   audio_fill(&audio_buf[AUDIO_HALF], AUDIO_HALF);
 }
+/* HOSTTEST:END audio */
 
 // These are arbitrary constants
 #define VMIN 0.25f // may need to calibrate these 
@@ -1400,7 +1701,7 @@ static void sythesis_generator(const drum_t *drum, const vec3_t *w_impact, const
 }
 
 /* ==========================================================================
- * Hit Detection Functions ESP32 Nano -> ESP32 DevKit -> STM32
+ * Hit Detection Functions (stick XIAO ESP32-C3 -> hub ESP32 DevKit -> STM32)
  * ========================================================================== */
 // Accel magnitude in g, same per-axis scaling as strength_calc
 static float accel_g(const imu_msg_t *m)
@@ -1508,6 +1809,34 @@ static uint8_t hit_detect(stick_state *s, const imu_msg_t *msg, const drum_t *dr
   return 0;
 }
 
+/* HOSTTEST:BEGIN diag */
+#if DIAG_STATS
+// Format the cumulative STAT line (TESTING.md section 5, exact keys and order).
+// Returns what snprintf returns (the untruncated length).
+static int diag_stat_line(char *out, size_t size, uint32_t t_ms)
+{
+  return snprintf(out, size,
+                  "STAT stm t_ms=%lu rx_bytes=%lu good=%lu crc=%lu icrc=%lu type=%lu id=%lu qdrop=%lu "
+                  "L_rx=%lu R_rx=%lu L_gap=%lu L_miss=%lu R_gap=%lu R_miss=%lu rst=%lu "
+                  "hits_L=%lu hits_R=%lu hap_sent=%lu hap_drop=%lu "
+                  "play_kick=%lu play_snare=%lu play_hat=%lu play_tom=%lu play_crash=%lu "
+                  "play_double=%lu\r\n",
+                  (unsigned long)t_ms, (unsigned long)rx_bytes, (unsigned long)rx_good,
+                  (unsigned long)rx_crc_err, (unsigned long)rx_inner_crc_err,
+                  (unsigned long)rx_bad_type, (unsigned long)rx_bad_id, (unsigned long)rx_q_drop,
+                  (unsigned long)diag_rx[PROTO_STICK_LEFT], (unsigned long)diag_rx[PROTO_STICK_RIGHT],
+                  (unsigned long)rx_seq_gap[PROTO_STICK_LEFT], (unsigned long)rx_seq_missing[PROTO_STICK_LEFT],
+                  (unsigned long)rx_seq_gap[PROTO_STICK_RIGHT], (unsigned long)rx_seq_missing[PROTO_STICK_RIGHT],
+                  (unsigned long)rx_restarts,
+                  (unsigned long)diag_hits[PROTO_STICK_LEFT], (unsigned long)diag_hits[PROTO_STICK_RIGHT],
+                  (unsigned long)haptic_tx_sent, (unsigned long)haptic_tx_drop,
+                  (unsigned long)diag_play_kick, (unsigned long)diag_play_snare,
+                  (unsigned long)diag_play_hat, (unsigned long)diag_play_tom,
+                  (unsigned long)diag_play_crash, (unsigned long)diag_play_double);
+}
+#endif
+/* HOSTTEST:END diag */
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_ESP_reciever */
@@ -1523,23 +1852,63 @@ void ESP_reciever(void *argument)
   // Start UART reception. From here on the hardware does the intake: DMA fills
   // rx_dma in a circle and HAL_UARTEx_RxEventCallback parses each frame into imuQueue.
   if (HAL_UARTEx_ReceiveToIdle_DMA(&huart2, rx_dma, sizeof(rx_dma)) != HAL_OK) {
+    // dbg("ERROR: USART2 DMA receive start failed\r\n");
     Error_Handler();
   }
+  // dbg("ESPRead: USART2 DMA receive started\r\n");
+#if DIAG_STATS
+  uint32_t diag_wake = osKernelGetTickCount();
+#endif
   /* Infinite loop */
   for (;;)
   {
-    // Nothing to do here: reception runs in the interrupt. The task just sleeps.
-    // rx_bytes / rx_good / rx_bad keep counting and can be watched in the debugger.
+    // Reception runs in the interrupt. The task just sleeps, checks RX is still
+    // running, and formats the (cumulative) link counters once a second
+    // (uncomment the HAL_UART_Transmit below to print them on LPUART1).
+#if DIAG_STATS
+    diag_wake += osKernelGetTickFreq();   // fixed 1 s period, however long the print took
+    osDelayUntil(diag_wake);
+#else
     osDelay(1000);
-    char line[129];
+#endif
+
+    // Safety net: if an error left RX stopped and the restart in HAL_UART_ErrorCallback
+    // failed, start it again here (in circular mode RxState stays BUSY_RX while running).
+    taskENTER_CRITICAL();
+    if (huart2.RxState == HAL_UART_STATE_READY)
+      rx_restart();
+    taskEXIT_CRITICAL();
+
+#if DIAG_STATS
+    // One STAT line per second (TESTING.md section 5). Blocking but bounded: this is the
+    // only LPUART1 user in this task; comp_trans' "hit" prints get HAL_BUSY while it runs.
+    static char stat_line[DIAG_STAT_LINE_MAX];
+    uint32_t t_ms = (uint32_t)((uint64_t)osKernelGetTickCount() * 1000U / osKernelGetTickFreq());
+    int n = diag_stat_line(stat_line, sizeof(stat_line), t_ms);
+    if (n > 0)
+    {
+      if (n >= (int)sizeof(stat_line))
+        n = (int)sizeof(stat_line) - 1;
+      (void)HAL_UART_Transmit(&hlpuart1, (uint8_t *)stat_line, (uint16_t)n, DIAG_STAT_TX_TIMEOUT_MS);
+    }
+#else
+    char line[256];
     imu_msg_t m = rx_latest;
-    int len = snprintf(line, sizeof(line), "bytes=%lu good=%lu bad=%lu id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
-                       rx_bytes, rx_good, rx_bad, m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+    int len = snprintf(line, sizeof(line),
+                       "rx bytes=%lu good=%lu crc=%lu icrc=%lu type=%lu id=%lu qdrop=%lu "
+                       "gap0=%lu/%lu gap1=%lu/%lu rst=%lu | tx sent=%lu drop=%lu | "
+                       "id=%d a=(%d,%d,%d) g=(%d,%d,%d)\r\n",
+                       (unsigned long)rx_bytes, (unsigned long)rx_good, (unsigned long)rx_crc_err,
+                       (unsigned long)rx_inner_crc_err, (unsigned long)rx_bad_type,
+                       (unsigned long)rx_bad_id, (unsigned long)rx_q_drop,
+                       (unsigned long)rx_seq_gap[0], (unsigned long)rx_seq_missing[0],
+                       (unsigned long)rx_seq_gap[1], (unsigned long)rx_seq_missing[1],
+                       (unsigned long)rx_restarts,
+                       (unsigned long)haptic_tx_sent, (unsigned long)haptic_tx_drop,
+                       m.id, m.ax, m.ay, m.az, m.gx, m.gy, m.gz);
+    (void)len;
     // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
-    rx_bytes = rx_good = rx_bad = 0;
-    // m.accel_x, m.accel_y, m.accel_z,
-    // m.gyro_x, m.gyro_y, m.gyro_z,
-    // m.mag_x, m.mag_y);
+#endif
   }
   /* USER CODE END 5 */
 }
@@ -1671,6 +2040,8 @@ void comp_trans(void *argument)
           s->bias_comp = true;
           s->calib = true;
           s->bias = false;
+          // dbg("[stick %d] gyro bias OK: (%d, %d, %d) spread=(%ld, %ld, %ld)\r\n", msg.id,
+          //     (int)s->update.g_x, (int)s->update.g_y, (int)s->update.g_z, diff_gx, diff_gy, diff_gz);
         }
         else
         {
@@ -1678,9 +2049,8 @@ void comp_trans(void *argument)
           s->sum_gy = 0;
           s->sum_gz = 0;
           s->bias_times = 100;
-          char line[129];
-          int len = snprintf(line, sizeof(line), "bias retry: spread = (%ld, %ld, %ld)\r\n", diff_gx, diff_gy, diff_gz);
-          // HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);
+          // dbg("[stick %d] bias retry (keep still): spread = (%ld, %ld, %ld), need <= 50\r\n",
+          //     msg.id, diff_gx, diff_gy, diff_gz);
         }
         s->max_gx = -32768;
         s->max_gy = -32768;
@@ -1697,6 +2067,8 @@ void comp_trans(void *argument)
 
       if (press_flag[msg.id] == 1)
       {
+        // dbg("[stick %d] CAL button pressed%s\r\n", msg.id,
+        //     s->bias_comp ? ", re-zeroing" : " (ignored: gyro bias not done yet)");
         if (s->bias_comp)
         {
           s->sum_ax = 0;
@@ -1742,10 +2114,12 @@ void comp_trans(void *argument)
         // each drum stick will need to calibrate independently of each other
         // ideally both are in the same position so similar values when calibrating
         s->calib = false;
+        // dbg("[stick %d] CAL done: roll=%d pitch=%d restMag=%d ready=%d\r\n", msg.id,
+        //     (int)s->att.roll, (int)s->att.pitch, (int)s->att.restMag, s->att.ready);
         // CAL feedback off for now
         // if (s->att.ready)
         // {
-        //   packer_helper(msg.id, 200);
+        //   haptic_send((uint8_t)msg.id, 200);
         // }
       }
 
@@ -1778,12 +2152,6 @@ void comp_trans(void *argument)
         // Inner zone = within +-25 deg of the CAL heading
         bool inner = (abs(diff_yaw * 10.0f) < 250);
 
-        // Zones per stick, by how far it has turned inward (left stick turning right,
-        // right stick turning left):
-        //   |yaw| < ZONE_CENTER_DEG          -> center drum (hi-hat / mid tom)
-        //   inward >= ZONE_KICK_DEG          -> kick
-        //   anything else past the center    -> stick's other drum (snare / crash)
-        // Convert yaw to "degrees turned left" so the comparison doesn't depend on mounting.
         float left_deg = YAW_POSITIVE_IS_LEFT ? diff_yaw : -diff_yaw;
         bool is_left_stick = (s->update.id == LEFT_STICK_ID);
         float inward_deg = is_left_stick ? -left_deg : left_deg; // >0 = turned toward the other stick
@@ -1796,10 +2164,26 @@ void comp_trans(void *argument)
           drum_to_play = is_left_stick ? &drum_snare : &drum_crash;
         }
 
+// #if DEBUG_ATTITUDE
+//         static uint16_t att_print_count[2];
+//         if (++att_print_count[msg.id] >= DEBUG_ATT_EVERY)
+//         {
+//           att_print_count[msg.id] = 0;
+//           // printed as integer tenths of a degree (no float printf needed)
+//           dbg("[stick %d] roll=%d pitch=%d yaw=%d diff_yaw=%d (x0.1 deg) zone=%s stroke=%u\r\n",
+//               msg.id, (int)(s->att.roll * 10.0f), (int)(s->att.pitch * 10.0f),
+//               (int)(s->att.yaw * 10.0f), (int)(diff_yaw * 10.0f),
+//               drum_to_play->drum_id, s->stroke_state);
+//         }
+// #endif
+
         // Hit detection + synthesis (inside hit_detect), after the drum for this zone is picked
         uint8_t hit = hit_detect(s, &msg, drum_to_play);
         if (hit > 0)
         {
+#if DIAG_STATS
+          diag_hits[(uint8_t)msg.id]++;
+#endif
           // Third state: both sticks hit the inner zone at the same time -> kick at max
           s->last_hit_inner = inner;
           stick_state *other = &sticks[1 - msg.id];
@@ -1807,11 +2191,15 @@ void comp_trans(void *argument)
               (s->last_hit_tick - other->last_hit_tick) <= MS_TO_TICKS(BOTH_HIT_WINDOW_MS))
           {
             play(&drum_kick, 1.0f, 1.0f, 1.0f);   // jerk, strike angle, speed all at max
+#if DIAG_STATS
+            diag_play_double++;
+#endif
             other->last_hit_inner = false;        // one kick per pair of hits
             s->last_hit_inner = false;
+            // dbg("[both] double inner hit -> kick at max\r\n");
           }
 
-          packer_helper(msg.id, hit);
+          haptic_send((uint8_t)msg.id, hit);   // non-blocking, PROTOCOL.md v2 HAPTIC frame
           char line[48];
           int len = snprintf(line, sizeof(line), "hit id=%d k=%u peak_rate=%d\r\n", msg.id, hit, (int)s->peak_rate);
           HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, len, 100);

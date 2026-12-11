@@ -5,7 +5,7 @@
 27	792	8185582553023930	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_it.c.obj	20a53119411b0509
 42	677	8185582553175143	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Core/Src/system_stm32l4xx.c.obj	4502f6b2a9aab53b
 21	722	8185582552969603	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/freertos.c.obj	302831848e8c1c58
-71	729	8186310866835323	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_msp.c.obj	80ca0f3c6e55245c
+18	292	8186645703175186	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_msp.c.obj	80ca0f3c6e55245c
 38	729	8185582553139241	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_timebase_tim.c.obj	3c8585909f60c4a
 78	708	8185582553534848	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_rcc.c.obj	2016d79f0e8fa6f0
 72	758	8185582553474824	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal.c.obj	61b3a79706e1b1ae
@@ -40,11 +40,11 @@
 1140	1503	8185582564158357	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/timers.c.obj	d40073a14d20dc2b
 955	1493	8185582562303779	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/tasks.c.obj	771948d95cfecc06
 1245	1762	8185582565216017	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os2.c.obj	d0a7775b72a74a13
-33	402	8186628980459963	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-403	797	8186628984156088	Haptic_Drumsticks.elf	b0d63a52321215eb
-30	233	8186645701459562	build.ninja	695d056a73dc6e8
-30	233	8186645701354479	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
-30	233	8186645701399572	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
+3	370	8186686967320607	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
+371	744	8186686970985205	Haptic_Drumsticks.elf	b0d63a52321215eb
+35	519	8186725954656151	build.ninja	695d056a73dc6e8
+35	519	8186725954171914	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
+35	519	8186725954539436	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
 1503	2577	8184567062702226	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai_ex.c.obj	f3e335a157740fc4
 1482	2635	8184567062496564	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai.c.obj	d0232b4a45c25df6
 18	100	8184673442887802	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/kick_raw.c.obj	4a308f13e47b9867
@@ -52,17 +52,57 @@
 27	111	8184673442968363	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/closed-hat_raw.c.obj	1e7af592ce3ebeb9
 31	124	8184673443013613	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/mid-tom_raw.c.obj	50fd253d14778713
 36	152	8184673443056496	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/crash_raw.c.obj	279884d50fa29c3c
-35	519	8186645701459562	build.ninja	695d056a73dc6e8
-35	519	8186645701459562	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake_install.cmake	695d056a73dc6e8
-35	519	8186645701459562	C:/Stanford Files/EE-186-Final-Project/Haptic_Drumsticks/build/Debug/cmake/stm32cubemx/cmake_install.cmake	695d056a73dc6e8
-18	292	8186645703175186	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_msp.c.obj	80ca0f3c6e55245c
-28	385	8186646713882047	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-386	705	8186646717463181	Haptic_Drumsticks.elf	b0d63a52321215eb
-36	978	8186667604414295	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-979	1531	8186667613836627	Haptic_Drumsticks.elf	b0d63a52321215eb
-27	415	8186677254442284	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-416	764	8186677258323405	Haptic_Drumsticks.elf	b0d63a52321215eb
-4	370	8186681260659776	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-371	776	8186681264315244	Haptic_Drumsticks.elf	b0d63a52321215eb
-3	370	8186686967320607	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	c7bf22e2b9d8805c
-371	744	8186686970985205	Haptic_Drumsticks.elf	b0d63a52321215eb
+208	577	8186726155284501	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/mid-tom_raw.c.obj	66b9c9f6db761f88
+139	623	8186726154594926	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/sysmem.c.obj	7aa7d706d919fa39
+197	637	8186726155174318	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/closed-hat_raw.c.obj	5a433763958e2241
+176	651	8186726154974035	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/kick_raw.c.obj	bcb1e577e0895e8a
+165	666	8186726154863920	CMakeFiles/Haptic_Drumsticks.dir/startup_stm32l4r5xx.s.obj	8181d22916292958
+186	685	8186726155069276	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/snare.c.obj	3b2adb11f2f41faa
+219	764	8186726155405088	CMakeFiles/Haptic_Drumsticks.dir/Core/drum_samples_c/crash_raw.c.obj	2d185b523efb8861
+152	1029	8186726154728302	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/syscalls.c.obj	64ea4db9a9295c5c
+92	1101	8186726154135304	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/freertos.c.obj	70716fda9fc1fee7
+127	1198	8186726154479713	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_timebase_tim.c.obj	235be1ca64c5eb0a
+104	1339	8186726154249214	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_it.c.obj	c5537ea88002b7be
+114	1513	8186726154359329	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/stm32l4xx_hal_msp.c.obj	2789ee3bec0ab50b
+579	1531	8186726159009324	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal.c.obj	452c956ae0ddb46a
+77	1553	8186726153973450	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	b391fb6b2d013a77
+268	1644	8186726155892078	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_tim_ex.c.obj	c456d1c3fb438ab4
+281	1720	8186726156067329	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_adc.c.obj	bab9b0d03580353c
+233	1784	8186726155550088	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Core/Src/system_stm32l4xx.c.obj	d7b43cc60f634d0a
+251	1818	8186726155726923	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_tim.c.obj	36a3db6bca031f0a
+624	1900	8186726159450114	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_rcc.c.obj	b806c1cc591e01cd
+299	1963	8186726156197357	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_adc_ex.c.obj	3464be3becf43255
+764	2051	8186726160854110	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_gpio.c.obj	b551f34ea54bfd00
+1101	2089	8186726164227608	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_i2c_ex.c.obj	50d7830e703ea7ff
+651	2118	8186726159720446	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_flash.c.obj	d89874678e0938f7
+667	2132	8186726159880591	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_flash_ex.c.obj	8e471f3348b124bf
+637	2151	8186726159585302	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_rcc_ex.c.obj	3df0feb791e9c876
+686	2265	8186726160070974	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_flash_ramfunc.c.obj	24bf23fcb34434f4
+1198	2279	8186726165192888	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_dma.c.obj	e5699bb29d4d9bf0
+1720	2557	8186726170417603	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_dac.c.obj	c583744a1002347e
+1514	2572	8186726168352083	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_pwr.c.obj	60cab86caf6ac6f6
+1339	2597	8186726166599770	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_dma_ex.c.obj	e01d6a62086563fa
+2132	2756	8186726174531180	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/list.c.obj	7e9ff0d210dd27c8
+2089	2875	8186726174110733	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/croutine.c.obj	11180da391e5c7ab
+1030	2889	8186726163511203	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_i2c.c.obj	6b9c1f837fbf3fb1
+2265	2892	8186726175862612	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/stream_buffer.c.obj	c1252bb816104b62
+2119	2925	8186726174405984	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/event_groups.c.obj	a0c5c738ba9506d
+1531	2995	8186726168517230	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_pwr_ex.c.obj	ab1272229862f1b4
+1644	3041	8186726169652074	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_exti.c.obj	7d96c398c39874d8
+2051	3042	8186726173729932	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai_ex.c.obj	387f2115d9b7665
+1964	3077	8186726172853725	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_sai.c.obj	605a186dca627f68
+1818	3102	8186726171389918	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_uart.c.obj	6707fbedc4f39e35
+2557	3109	8186726178787029	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/timers.c.obj	55ef6b4ceacc77e2
+2597	3119	8186726179187540	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/portable/MemMang/heap_4.c.obj	bf944398cc4209b4
+1901	3123	8186726172223286	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_uart_ex.c.obj	5c15394d4430acb8
+2151	3133	8186726174721518	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/queue.c.obj	f1165fffb73f5c0c
+2280	3176	8186726176012649	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/tasks.c.obj	5147d8d2684f5d1b
+1785	3191	8186726171057130	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_dac_ex.c.obj	20e8edd5df529541
+1553	3199	8186726168742384	cmake/stm32cubemx/CMakeFiles/STM32_Drivers.dir/__/__/Drivers/STM32L4xx_HAL_Driver/Src/stm32l4xx_hal_cortex.c.obj	d50af8a3867f6058
+2756	3229	8186726180779086	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F/port.c.obj	e3a823116644abb7
+2573	3516	8186726178937125	cmake/stm32cubemx/CMakeFiles/FreeRTOS.dir/__/__/Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS_V2/cmsis_os2.c.obj	302b12b57870fcd9
+3516	4782	8186726188371664	Haptic_Drumsticks.elf	a34f063025a10f6e
+92	2398	8186738354148538	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	b391fb6b2d013a77
+2399	4574	8186738377205057	Haptic_Drumsticks.elf	a34f063025a10f6e
+51	891	8186749612126292	CMakeFiles/Haptic_Drumsticks.dir/Core/Src/main.c.obj	b391fb6b2d013a77
+892	1584	8186749620531682	Haptic_Drumsticks.elf	a34f063025a10f6e
