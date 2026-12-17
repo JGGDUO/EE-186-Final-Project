@@ -1,5 +1,5 @@
 /* Host unit tests for the STM32 receiver. Built by tests/host/run.sh, which generates
- * build/extracted.c from the HOSTTEST blocks of Haptic_Drumsticks/Core/Src/main.c.
+ * build/extracted.c from the HOSTTEST blocks of Haptic_Drumsticks_STM32/Core/Src/main.c.
  * Everything below the #include of extracted.c is test code; everything in extracted.c
  * is the real firmware code. Tests run in order and share main.c's static state
  * (function-local statics such as the haptic seq and the parser's per-stick last seq

@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "Drumstick Receiver"
+		},
+		{
+			"path": "../Drumstick Sender/Drumstick Sender Main"
+		}
+	],
+	"settings": {}
+}

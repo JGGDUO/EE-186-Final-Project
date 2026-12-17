@@ -48,15 +48,15 @@ The screen redraws twice a second and shows one block per board:
 ## Flashing the test builds
 
 ```sh
-cd "Drumstick Sender"
+cd "Drumstick Sender/Drumstick Sender Main"
 pio run -e left_stick_test  -t upload --upload-port /dev/cu.usbmodem101
 pio run -e right_stick_test -t upload --upload-port /dev/cu.usbmodem2101
 
-cd "../Drumstick Reciever"
+cd "../../Drumstick Receiver/Drumstick Receiver"
 pio run -e hub_test -t upload --upload-port /dev/cu.usbserial-XXXX
 ```
 
-STM32: in `Haptic_Drumsticks/Core/Src/main.c` set `#define DIAG_STATS 1`, then build and flash
+STM32: in `Haptic_Drumsticks_STM32/Core/Src/main.c` set `#define DIAG_STATS 1`, then build and flash
 from CubeIDE. The STAT lines come out on LPUART1 (the ST-Link virtual COM port) at 115200.
 
 To go back to normal firmware, flash `left_stick`, `right_stick` and `esp32doit-devkit-v1`, and set

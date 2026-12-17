@@ -1,5 +1,5 @@
 #!/bin/sh
-# Host unit tests for the STM32 receiver firmware (Haptic_Drumsticks/Core/Src/main.c)
+# Host unit tests for the STM32 receiver firmware (Haptic_Drumsticks_STM32/Core/Src/main.c)
 # ===================================================================================
 #
 # Run:      tests/host/run.sh            (from any directory; needs clang or cc, awk, grep)
@@ -28,7 +28,7 @@ set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-MAIN_C=${MAIN_C:-"$ROOT/Haptic_Drumsticks/Core/Src/main.c"}
+MAIN_C=${MAIN_C:-"$ROOT/Haptic_Drumsticks_STM32/Core/Src/main.c"}
 TESTING_MD="$ROOT/TESTING.md"
 OUT="$HERE/build"
 CC=${CC:-clang}

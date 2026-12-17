@@ -34,6 +34,7 @@
 #include <string.h>
 #include "FreeRTOS.h"   // taskENTER_CRITICAL / taskEXIT_CRITICAL for the haptic TX FIFO
 #include "task.h"
+#include "screen.h"
 
 /* USER CODE END Includes */
 
@@ -245,6 +246,13 @@ const osThreadAttr_t compute_trans_attributes = {
   .stack_size = 512 * 4,
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
+/* Definitions for screen */
+osThreadId_t screenHandle;
+const osThreadAttr_t screen_attributes = {
+  .name = "screen",
+  .stack_size = 256 * 4,
+  .priority = (osPriority_t) osPriorityLow,
+};
 /* USER CODE BEGIN PV */
 /* HOSTTEST:BEGIN vars */
 static uint8_t rx_dma[128];
@@ -280,6 +288,13 @@ static volatile uint32_t diag_play_kick, diag_play_snare, diag_play_hat, diag_pl
 static volatile uint32_t diag_play_double;   // both sticks hit the inner zone together -> kick
 #endif
 /* HOSTTEST:END vars */
+// Screen: tick of the last sample each stick spent calibrating (gyro bias or CAL re-zero).
+// Written by comp_trans, read by screen_task. A stick that stops sending stops counting
+// after SCREEN_CAL_TIMEOUT_MS, so a missing stick can't leave "Calibrating" up forever.
+static volatile uint32_t calib_tick[2];
+static volatile uint8_t calib_seen[2];
+#define SCREEN_CAL_TIMEOUT_MS 300U
+#define SCREEN_PERIOD_MS      100U   // screen_task runs 10 times a second
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -296,6 +311,7 @@ static void MX_LPUART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 void ESP_reciever(void *argument);
 void comp_trans(void *argument);
+void screen_task(void *argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -465,6 +481,9 @@ int main(void)
 
   /* creation of compute_trans */
   compute_transHandle = osThreadNew(comp_trans, NULL, &compute_trans_attributes);
+
+  /* creation of screen */
+  screenHandle = osThreadNew(screen_task, NULL, &screen_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -2116,6 +2135,13 @@ void comp_trans(void *argument)
         // }
       }
 
+      // Screen: this stick is still calibrating (bias collecting/retrying, or CAL averaging)
+      if (s->bias_times > 0 || s->bias || s->calib)
+      {
+        calib_tick[msg.id] = osKernelGetTickCount();
+        calib_seen[msg.id] = 1;
+      }
+
       // Fused attitude: only once this stick is calibrated and not mid re-zero
       if (s->att.ready && !s->calib)
       {
@@ -2201,6 +2227,98 @@ void comp_trans(void *argument)
     }
   }
   /* USER CODE END comp_trans */
+}
+
+/* USER CODE BEGIN Header_screen_task */
+/**
+* @brief Function implementing the screen thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_screen_task */
+void screen_task(void *argument)
+{
+  /* USER CODE BEGIN screen_task */
+  // Lowest-priority task: blocking I2C here never delays audio or hit detection.
+  static const char *kind_name[] = { "none", "OLED", "16x2 LCD" };
+  screen_logic_t logic = {0};
+  screen_kind_t kind = SCREEN_NONE;
+  screen_view_t last_view = VIEW_KEEP_PLAYING;
+  int last_pct = -1;
+  int reported = -1;   // last display result printed on LPUART1
+  uint32_t next_probe = 0;
+  uint32_t wake = osKernelGetTickCount();
+
+  for (;;)
+  {
+    wake += MS_TO_TICKS(SCREEN_PERIOD_MS);
+    uint32_t now = osKernelGetTickCount();
+    uint32_t now_ms = now * 1000U / osKernelGetTickFreq();
+
+    // Look for the display at start-up, and again every 2 s while there isn't one
+    if (kind == SCREEN_NONE && (int32_t)(now - next_probe) >= 0)
+    {
+      kind = screen_init(&hi2c1);
+      next_probe = now + MS_TO_TICKS(2000U);
+      last_pct = -1;   // force a full redraw
+      if ((int)kind != reported)   // print only when the result changes
+      {
+        reported = (int)kind;
+        char line[80] = "[screen] display: ";   // no snprintf: this task has a 1 KB stack
+        strcat(line, kind_name[kind]);
+        if (kind == SCREEN_NONE)
+        {
+          // Show whatever does answer on I2C1, in case the display uses an unexpected address
+          static const char hex[] = "0123456789ABCDEF";
+          uint8_t found[8];
+          int n = screen_scan(&hi2c1, found, 8);
+          strcat(line, n ? " (I2C1 answers at:" : " (nothing on I2C1 PB8/PB9");
+          for (int i = 0; i < n; i++)
+          {
+            char a[6] = " 0x00";
+            a[3] = hex[found[i] >> 4];
+            a[4] = hex[found[i] & 0xF];
+            strcat(line, a);
+          }
+          strcat(line, ")");
+        }
+        strcat(line, "\r\n");
+        HAL_UART_Transmit(&hlpuart1, (uint8_t *)line, (uint16_t)strlen(line), 20);
+      }
+    }
+
+    // Calibrating = either stick spent a sample calibrating in the last 300 ms
+    bool cal = false;
+    for (int i = 0; i < 2; i++)
+      if (calib_seen[i] && (now - calib_tick[i]) < MS_TO_TICKS(SCREEN_CAL_TIMEOUT_MS))
+        cal = true;
+
+    int pct;
+    screen_view_t view = screen_pick(&logic, now_ms, cal, ADC_buf[0], &pct);
+
+    // Only talk to the display when what it shows changes
+    if (kind != SCREEN_NONE && (view != last_view || last_pct < 0 ||
+                                (view == VIEW_VOLUME && pct != last_pct)))
+    {
+      if (screen_draw(view, pct))
+      {
+        last_view = view;
+        last_pct = pct;
+      }
+      else
+      {
+        kind = SCREEN_NONE;   // unplugged or glitched: probe again
+      }
+    }
+
+    // A slow draw (a full OLED frame is ~100 ms at 100 kHz I2C) restarts the period
+    // instead of running back-to-back passes to catch up
+    uint32_t t = osKernelGetTickCount();
+    if ((int32_t)(wake - t) <= 0)
+      wake = t + 1U;
+    osDelayUntil(wake);
+  }
+  /* USER CODE END screen_task */
 }
 
 /**
